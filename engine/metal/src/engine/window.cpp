@@ -92,25 +92,33 @@ static const char* gdn_scan_name(const std::string& device, int T) {
     }();
     if (!forced.empty()) return forced.c_str();
     if (device == "Apple M4") return "gdn_scanr_4_8";
+    if (device == "Apple M1 Ultra") return "gdn_scanr_4_8";
     if (device == "Apple M5 Max" && T >= 4096) return "gdn_scanr_4_4";
     return "gdn_scanr_4";
 }
 
-// The M5 family's dense GEMM tiles for the prompt (bit-identical to the 64 x 64 tile: the tile only splits the output; measured on
-// an M5 Max, T = 2048 / 4096): the GDN out projection (N 2560, K 6144) 64 x 128 (1.17 -> 0.99 ms), the wide input projections
-// (N >= 6144) 128 x 64.  Other chips keep 64 x 64 (M4: no gain).  STRATA_METAL_GEMM_TILES=0 keeps the old tiles everywhere.
-static void gemm_tile(const std::string& device, int Nn, int K, int& tm, int& tn) {
+// The M5 / M1 Ultra dense GEMM tiles for the prompt (bit-identical to the 64 x 64 tile: the tile only splits the output).
+// STRATA_METAL_GEMM_TILES=0 keeps the old tiles everywhere.
+static void gemm_tile(const std::string& device, int Nn, int K, int& tm, int& tn, int& sg) {
     static const bool off = [] { const char* e = std::getenv("STRATA_METAL_GEMM_TILES"); return e && std::string(e) == "0"; }();
-    if (off || device.rfind("Apple M5", 0) != 0) return;
-    if (Nn == strata_metal::geo::N && K == strata_metal::geo::ZV) { tm = 64; tn = 128; }
-    else if (Nn >= 6144) { tm = 128; tn = 64; }
+    if (off) return;
+    if (device.rfind("Apple M5", 0) == 0) {
+        if (Nn == strata_metal::geo::N && K == strata_metal::geo::ZV) { tm = 64; tn = 128; sg = 4; }
+        else if (Nn >= 6144) { tm = 128; tn = 64; sg = 4; }
+    } else if (device == "Apple M1 Ultra") {
+        // mm_bench on M1 Ultra: 64_32_2 hits 14.38 TFLOP/s (vs 64_64_4 13.97) and doubles grid occupancy for narrow N (hc_down N=260, K=8192)
+        if (Nn >= 128 && Nn <= 512 && K >= 2048) { tm = 64; tn = 32; sg = 2; }
+        else if (Nn >= 2048) { tm = 64; tn = 32; sg = 2; }
+    }
 }
 // The four GDN input projections (qkv, z, alpha, beta) as ONE GEMM with a 16480 float output row (M5 family: 3.09 -> 2.87 ms a layer at
 // T = 2048; gdn_pre / gdn_post read the pieces at that stride, function constant 7).  Bit-identical to the separate GEMMs.
-// STRATA_METAL_GDN_FUSE=0 keeps the separate ones.
+// STRATA_METAL_GDN_FUSE=0 keeps the separate ones, =1 forces on.
 static bool gdn_fused_inputs(const std::string& device) {
-    static const bool off = [] { const char* e = std::getenv("STRATA_METAL_GDN_FUSE"); return e && std::string(e) == "0"; }();
-    return !off && device.rfind("Apple M5", 0) == 0;
+    static const char* e = std::getenv("STRATA_METAL_GDN_FUSE");
+    if (e && std::string(e) == "0") return false;
+    if (e && std::string(e) == "1") return true;
+    return device.rfind("Apple M5", 0) == 0 || device == "Apple M1 Ultra";
 }
 
 namespace {
@@ -234,6 +242,7 @@ struct PromptBufs {
     bool k4 = false;
     bool v3e = false;
     bool v6 = false;             // ragged expert tiles (mm_gu6 / mm_down6): groups of ms 16-row subtiles share one weight decode
+    bool v6tg = false;           // ragged expert tiles for M1-M4 (!k4): threadgroup-staged weights shared across ms 16-row subtiles
     int ms = 1;
     bool fused = false;          // the GDN input projections as one GEMM (gdn_fused_inputs)            // the M5's expert kernels (v3): not for the trellis types, which have only v2
     bool sxhl = false;           // sxmm/sxsg: activations as fp16 hi + lo (two matmuls), Q4M_PF_HL=1 on
