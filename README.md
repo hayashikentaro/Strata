@@ -25,6 +25,9 @@
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
+> **About this fork:** this fork addresses Strata's under-optimization on early Apple Silicon (M1) chips. It adds fixes and tuning so Strata runs well on M1 Macs.
+> このフォークは、Apple 初期チップ（M1）への最適化が不足している問題に対応し、M1 Mac で快適に動作するよう修正・調整したリポジトリです。
+
 ## Models
 
 We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
