@@ -25,8 +25,8 @@
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
-> **About this fork:** this fork addresses Strata's under-optimization on early Apple Silicon (M1) chips. It adds fixes and tuning so Strata runs well on M1 Macs.
-> このフォークは、Apple 初期チップ（M1）への最適化が不足している問題に対応し、M1 Mac で快適に動作するよう修正・調整したリポジトリです。
+> **About this fork:** this fork addresses Strata's under-optimization on early Apple Silicon chips (the M1 and M2 generations). Upstream tunes its Metal kernels on newer M4/M5 chips, so older chips lose speed or hit other issues; this fork adds fixes and tuning for them. See upstream issues [#4025](https://github.com/Niko1221/Strata/issues/4025), [#8487](https://github.com/Niko1221/Strata/issues/8487) and [#9301](https://github.com/Niko1221/Strata/issues/9301).
+> このフォークは、Apple Silicon の初期チップ（M1・M2 世代）への最適化が不足している問題に対応したリポジトリです。上流（upstream）は M4/M5 を中心に Metal カーネルを調整しているため、旧世代のチップでは速度低下や不具合が起きます。このフォークはその修正と調整を行います。根拠は上流の issue [#4025](https://github.com/Niko1221/Strata/issues/4025)・[#8487](https://github.com/Niko1221/Strata/issues/8487)・[#9301](https://github.com/Niko1221/Strata/issues/9301)。
 
 ## Models
 
