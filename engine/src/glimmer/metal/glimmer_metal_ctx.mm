@@ -116,11 +116,21 @@ MetalCtx::MetalCtx() : impl_(new Impl()) {
         caps_.has_bfloat16 = (caps_.apple_family >= 9);
         caps_.has_simdgroup_mm = (caps_.apple_family >= 7);
 
+        NSError* lerr = nil;
+#if defined(STRATA_GLIMMER_METAL_JIT)
+        // The embedded bytes are the shader sources (build without Apple's offline Metal compiler)
+        NSString* src = [[NSString alloc] initWithBytes:kGlimmerMetallibBytes
+                                                 length:kGlimmerMetallibSize
+                                               encoding:NSUTF8StringEncoding];
+        MTLCompileOptions* opts = [MTLCompileOptions new];
+        opts.languageVersion = MTLLanguageVersion3_1;
+        impl_->lib = [impl_->dev newLibraryWithSource:src options:opts error:&lerr];
+#else
         // Load embedded precompiled .metallib directly from memory
         dispatch_data_t ddata = dispatch_data_create(
             kGlimmerMetallibBytes, kGlimmerMetallibSize, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        NSError* lerr = nil;
         impl_->lib = [impl_->dev newLibraryWithData:ddata error:&lerr];
+#endif
         if (!impl_->lib) {
             std::string msg = lerr ? std::string(lerr.localizedDescription.UTF8String) : "unknown";
             throw std::runtime_error("MetalCtx: failed to load embedded metallib: " + msg);

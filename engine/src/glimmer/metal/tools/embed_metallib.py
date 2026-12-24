@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Embed a compiled Metal .metallib binary as a C++ byte array header + SHA-256 hash."""
+"""Embed a compiled .metallib (or, for a JIT build, the .metal sources) as a C++ byte array header + SHA-256 hash."""
 import hashlib
 import os
 import sys
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
-        sys.stderr.write("Usage: embed_metallib.py <input.metallib> <output.h>\n")
+    if len(sys.argv) < 3:
+        sys.stderr.write("Usage: embed_metallib.py <input.metallib | a.metal b.metal ...> <output.h>\n")
         return 2
-    src, dst = sys.argv[1], sys.argv[2]
-    with open(src, "rb") as f:
-        data = f.read()
+    srcs, dst = sys.argv[1:-1], sys.argv[-1]
+    parts = []
+    for src in srcs:
+        with open(src, "rb") as f:
+            parts.append(f.read())
+    data = b"\n".join(parts)
     digest = hashlib.sha256(data).hexdigest()
 
     os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)

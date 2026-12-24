@@ -119,6 +119,8 @@ if(APPLE)
   set(_glimmer_metallib        "${_glimmer_metal_gen_dir}/glimmer_kernels.metallib")
   set(_glimmer_metallib_hdr    "${_glimmer_metal_gen_dir}/glimmer_metallib_embedded.h")
 
+  option(STRATA_GLIMMER_METAL_JIT "Embed the Metal shader sources and compile them at start-up (no offline Metal compiler needed)" OFF)
+  if(NOT STRATA_GLIMMER_METAL_JIT)
   add_custom_command(
     OUTPUT "${_glimmer_metal_quant_air}"
     COMMAND xcrun -sdk macosx metal -std=metal3.1 -mmacosx-version-min=${_glimmer_osx_deploy} -O3
@@ -158,6 +160,21 @@ if(APPLE)
     COMMENT "Embedding glimmer_kernels.metallib into C++ header"
     VERBATIM
   )
+  else()
+    set(_glimmer_metal_srcs
+      "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_quant.metal"
+      "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_ops.metal"
+    )
+    add_custom_command(
+      OUTPUT "${_glimmer_metallib_hdr}"
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/metal/tools/embed_metallib.py"
+              ${_glimmer_metal_srcs} "${_glimmer_metallib_hdr}"
+      DEPENDS ${_glimmer_metal_srcs} "${CMAKE_CURRENT_SOURCE_DIR}/metal/tools/embed_metallib.py"
+      COMMENT "Embedding the Metal shader sources into C++ header"
+      VERBATIM
+    )
+    add_compile_definitions(STRATA_GLIMMER_METAL_JIT=1)
+  endif()
 
   set(_glimmer_metal_includes
     "${CMAKE_CURRENT_SOURCE_DIR}/metal/shim"
