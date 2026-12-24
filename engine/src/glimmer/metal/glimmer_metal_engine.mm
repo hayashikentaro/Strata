@@ -3134,7 +3134,8 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 sp = impl_->suffix.peek_result(tok, std::min(64, max_allowed_w));
             }
             int W = 0;
-            if (sp.can_wide64() && rem_gen >= 32 && max_allowed_w >= 64) W = 64;
+            if (impl_->use_fd_gemv) W = SuffixDrafter::width_cheap_t1(sp, std::min(max_allowed_w, rem_gen));
+            else if (sp.can_wide64() && rem_gen >= 32 && max_allowed_w >= 64) W = 64;
             else if (sp.can_wide32() && rem_gen >= 16 && max_allowed_w >= 32) W = 32;
             else if (sp.has_draft()) W = SuffixDrafter::adaptive_width(1 + sp.draft_len, std::min(max_allowed_w, 16));
             if (W < 2) {

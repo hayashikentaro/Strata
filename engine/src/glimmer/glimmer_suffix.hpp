@@ -1112,6 +1112,14 @@ public:
         return 0;
     }
 
+    // Block width where a single-token pass is cheap next to a wide one: on M1 and M2 GPUs a pass of 16, 32 or 64 tokens
+    // costs about 5, 9 or 13 single ones, and a short match rarely runs on for that long. 0 = do not draft.
+    static int width_cheap_t1(const SuffixPeekResult& sp, int max_width) noexcept {
+        const int m = sp.matched_ctx_len;
+        const int w = adaptive_width(1 + sp.draft_len, std::min(max_width, m >= 32 ? 64 : m >= 20 ? 32 : m >= 12 ? 16 : 0));
+        return w >= 4 ? w : 0;
+    }
+
     // Strictly read-only suffix lookup using hist_.back() as anchor.
     // Selects adaptive width W in {1, 2, 4, 8, 16, 32, 64} <= max_width without mutating any state.
     SuffixProposal peek(int max_width = kMaxWidth) const {

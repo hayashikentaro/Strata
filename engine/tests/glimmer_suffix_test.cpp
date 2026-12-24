@@ -165,6 +165,48 @@ void test_adaptive_width_buckets() {
     assert(SD::adaptive_width(64, 48) == 32);
 }
 
+void test_width_cheap_t1() {
+    using SD = strata::glimmer::SuffixDrafter;
+    using Peek = strata::glimmer::SuffixPeekResult;
+    auto width = [](int match, int draft, int max_width) {
+        Peek sp;
+        sp.matched_ctx_len = match;
+        sp.draft_len = draft;
+        return SD::width_cheap_t1(sp, max_width);
+    };
+    assert(width(11, 63, 64) == 0);
+    assert(width(12, 63, 64) == 16);
+    assert(width(19, 63, 64) == 16);
+    assert(width(20, 63, 64) == 32);
+    assert(width(31, 63, 64) == 32);
+    assert(width(32, 63, 64) == 64);
+    assert(width(64, 62, 64) == 32); // never wider than the tokens there are to check
+    assert(width(64, 3, 64) == 4);
+    assert(width(64, 2, 64) == 0);   // a pass of 2 costs more than two single ones
+    assert(width(64, 63, 10) == 8);
+    assert(width(64, 63, 3) == 0);
+    assert(SD::width_cheap_t1(Peek{}, 64) == 0);
+
+    // A long copy: single tokens until 12 match, then wider passes that keep the cursor.
+    std::vector<int32_t> prompt(400);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<int32_t>(1000 + i);
+    SD sd;
+    sd.reset(prompt, prompt[0]);
+    std::vector<int> widths;
+    size_t g = 1; // prompt[0..g-1] has been copied
+    while (g < 200) {
+        const Peek sp = sd.peek_result(prompt[g - 1], 64);
+        const int w = SD::width_cheap_t1(sp, 64);
+        widths.push_back(w);
+        const int n = std::max(w, 1);
+        sd.commit(n, &prompt[g], w > 0 ? sp.tentative_cursor + n : -1);
+        g += static_cast<size_t>(n);
+    }
+    std::vector<int> want(11, 0);
+    want.insert(want.end(), {16, 32, 64, 64, 64});
+    assert(widths == want);
+}
+
 void test_const_peek_commit_and_wide_gating() {
     using strata::glimmer::SuffixDrafter;
     using strata::glimmer::SuffixPeekResult;
@@ -731,6 +773,7 @@ int main() {
     test_exp_race_row();
     test_row_top_k();
     test_adaptive_width_buckets();
+    test_width_cheap_t1();
     test_const_peek_commit_and_wide_gating();
     test_hysteresis_and_table_b_3gram();
     test_table_b_priority_over_prompt();
