@@ -1711,11 +1711,10 @@ struct GlimmerEngine::Impl {
             const NSUInteger gy = static_cast<NSUInteger>((T + 3) / 4);
             [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
-            uint32_t n_sp = 1;
-            if (eff_kv >= 8192)      n_sp = (T == 1) ? 32 : std::max<uint32_t>(4u, std::min<uint32_t>(16u, 64u / static_cast<uint32_t>(T)));
-            else if (eff_kv >= 2048) n_sp = (T == 1) ? 16 : std::max<uint32_t>(2u, std::min<uint32_t>(8u, 32u / static_cast<uint32_t>(T)));
-            else if (eff_kv >= 512)  n_sp = (T == 1) ? 8 : 2;
-            else if (eff_kv >= 128)  n_sp = (T == 1) ? 4 : 1;
+            uint32_t n_sp = 2;
+            if (eff_kv >= 8192)     n_sp = (T == 1) ? 32 : 16;
+            else if (eff_kv >= 512) n_sp = (T == 1) ? 16 : 8;
+            else if (eff_kv >= 128) n_sp = (T == 1) ? 8 : 4;
             a.n_splits = std::min<uint32_t>(n_sp, kMaxSplits);
 
             id<MTLComputePipelineState> pso1 = MetalCtx::as_pso(ctx.get_pso("k_gqa_splitk_s1"));
@@ -1727,7 +1726,7 @@ struct GlimmerEngine::Impl {
             [enc setBuffer:MetalCtx::as_buf(kv_part_m) offset:0 atIndex:4];
             [enc setBuffer:MetalCtx::as_buf(kv_part_l) offset:0 atIndex:5];
             [enc setBytes:&a length:sizeof(a) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_head), static_cast<NSUInteger>(T), a.n_splits)
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_head / 4), static_cast<NSUInteger>(T), a.n_splits)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
             id<MTLComputePipelineState> pso2 = MetalCtx::as_pso(ctx.get_pso("k_gqa_splitk_s2"));

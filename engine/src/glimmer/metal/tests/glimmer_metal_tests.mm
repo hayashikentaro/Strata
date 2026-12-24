@@ -6,6 +6,7 @@
 // 4. Verifies k_dflash_selector_chain15 vs cpu_dflash_selector_chain15 bit-for-bit
 // 5. Verifies every load-time repack (k_repack_iq_to_rp) is lossless, through each decoder that reads the result
 // 6. Verifies the T=1 field-denormal kernels: probe, k_gemv_fd per type and row count, k_gemv_swiglu_fd for all type pairs
+// 7. Verifies decode attention (k_gqa_splitk_s1 + s2) vs FP64: FP16 and Q8_0 KV, ring wrap, 1..32 splits, both GQA ratios
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -794,6 +795,112 @@ bool test_flash_attn_prefill_noncausal(MetalCtx& ctx) {
     return ok;
 }
 
+bool test_splitk_attention(MetalCtx& ctx) {
+    constexpr int kH = 32, kD = 128, kCap = 4096, kMaxT = 15, kMaxSplits = 32;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(kD));
+    std::mt19937 rng(77);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    std::vector<float> h_q(static_cast<size_t>(kMaxT) * kH * kD);
+    for (float& v : h_q) v = dist(rng);
+    // KV cells of the widest case (8 KV heads); each case reads its own n_kv out of the same bytes.
+    const size_t kv_floats = static_cast<size_t>(kCap) * 8 * kD;
+    std::vector<__fp16> h_kv16[2];
+    std::vector<uint8_t> h_kv8[2];
+    for (int i = 0; i < 2; ++i) {
+        h_kv16[i].resize(kv_floats);
+        for (auto& v : h_kv16[i]) v = static_cast<__fp16>(dist(rng));
+        h_kv8[i].resize(static_cast<size_t>(kCap) * (2 * kD + 16));
+        for (int t = 0; t < kCap; ++t) {
+            uint8_t* cell = h_kv8[i].data() + static_cast<size_t>(t) * (2 * kD + 16);
+            for (int d = 0; d < 2 * kD; ++d) cell[d] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(rng() % 255u) - 127));
+            for (int g = 0; g < 8; ++g) reinterpret_cast<__fp16*>(cell + 2 * kD)[g] = static_cast<__fp16>(0.01f + 0.002f * g);
+        }
+    }
+    MetalBuf d_q = ctx.upload_shared(h_q.data(), h_q.size() * sizeof(float));
+    MetalBuf d_16[2], d_8[2];
+    for (int i = 0; i < 2; ++i) {
+        d_16[i] = ctx.upload_shared(h_kv16[i].data(), h_kv16[i].size() * sizeof(__fp16));
+        d_8[i] = ctx.upload_shared(h_kv8[i].data(), h_kv8[i].size());
+    }
+    const size_t parts = static_cast<size_t>(kMaxT) * kH * kMaxSplits;
+    MetalBuf d_po = ctx.alloc_shared(parts * kD * sizeof(float));
+    MetalBuf d_pm = ctx.alloc_shared(parts * sizeof(float));
+    MetalBuf d_pl = ctx.alloc_shared(parts * sizeof(float));
+    MetalBuf d_o = ctx.alloc_shared(h_q.size() * sizeof(float), true);
+
+    struct Case { int pos0, T, n_kv, sw_win, kv_cap; uint32_t causal, q8, n_splits; };
+    const Case cases[] = {
+        {0, 1, 2, 2048, kCap, 1, 0, 2},   {1, 1, 2, 0, 0, 1, 1, 32},       {99, 1, 2, 2048, kCap, 1, 0, 2},
+        {6000, 1, 2, 2048, kCap, 1, 0, 16}, {3000, 1, 2, 0, 0, 1, 1, 16},  {700, 4, 2, 2048, kCap, 1, 0, 8},
+        {1500, 15, 2, 0, 0, 1, 1, 8},     {5000, 15, 8, 2048, 2064, 0, 0, 8},
+    };
+    bool all_ok = true;
+    for (const Case& c : cases) {
+        AttnArgs a{c.pos0, static_cast<uint32_t>(c.T), kH, static_cast<uint32_t>(c.n_kv), kD, c.sw_win, c.kv_cap,
+                   c.causal, scale, c.q8, c.n_splits, 0u};
+        ctx.begin_cmd();
+        id<MTLComputeCommandEncoder> enc = ctx.encoder();
+        [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso("k_gqa_splitk_s1"))];
+        [enc setBuffer:MetalCtx::as_buf(d_q) offset:0 atIndex:0];
+        [enc setBuffer:MetalCtx::as_buf(c.q8 ? d_8[0] : d_16[0]) offset:0 atIndex:1];
+        [enc setBuffer:MetalCtx::as_buf(c.q8 ? d_8[1] : d_16[1]) offset:0 atIndex:2];
+        [enc setBuffer:MetalCtx::as_buf(d_po) offset:0 atIndex:3];
+        [enc setBuffer:MetalCtx::as_buf(d_pm) offset:0 atIndex:4];
+        [enc setBuffer:MetalCtx::as_buf(d_pl) offset:0 atIndex:5];
+        [enc setBytes:&a length:sizeof(a) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(kH / 4, c.T, c.n_splits) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso("k_gqa_splitk_s2"))];
+        [enc setBuffer:MetalCtx::as_buf(d_po) offset:0 atIndex:0];
+        [enc setBuffer:MetalCtx::as_buf(d_pm) offset:0 atIndex:1];
+        [enc setBuffer:MetalCtx::as_buf(d_pl) offset:0 atIndex:2];
+        [enc setBuffer:MetalCtx::as_buf(d_o) offset:0 atIndex:3];
+        [enc setBytes:&a length:sizeof(a) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(kH, c.T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        ctx.commit_and_wait();
+
+        auto kv_at = [&](int which, int t, int kvh, int d) -> double {
+            const size_t phys = static_cast<size_t>(c.kv_cap > 0 ? t % c.kv_cap : t);
+            if (!c.q8) return h_kv16[which][(phys * c.n_kv + kvh) * kD + d];
+            const uint8_t* cell = h_kv8[which].data() + phys * (2 * kD + 16);
+            const int e = kvh * kD + d;
+            return static_cast<double>(static_cast<int8_t>(cell[e])) * static_cast<double>(reinterpret_cast<const __fp16*>(cell + 2 * kD)[e / 32]);
+        };
+        double worst = 0.0;
+        for (int row = 0; row < c.T; row += std::max(1, c.T - 1)) {
+            const int k_end = c.causal ? c.pos0 + row + 1 : c.pos0;
+            const int k_beg = (c.sw_win > 0 && k_end > c.sw_win) ? k_end - c.sw_win : 0;
+            for (int h : {0, 5, 17, 31}) {
+                const int kvh = h / (kH / c.n_kv);
+                std::vector<double> sc(static_cast<size_t>(k_end - k_beg)), o(kD, 0.0);
+                double m = -1e300, l = 0.0;
+                for (int t = k_beg; t < k_end; ++t) {
+                    double dot = 0.0;
+                    for (int d = 0; d < kD; ++d) dot += static_cast<double>(h_q[(static_cast<size_t>(row) * kH + h) * kD + d]) * kv_at(0, t, kvh, d);
+                    sc[static_cast<size_t>(t - k_beg)] = dot * scale;
+                    m = std::max(m, dot * scale);
+                }
+                for (int t = k_beg; t < k_end; ++t) {
+                    const double p = std::exp(sc[static_cast<size_t>(t - k_beg)] - m);
+                    l += p;
+                    for (int d = 0; d < kD; ++d) o[d] += p * kv_at(1, t, kvh, d);
+                }
+                const float* got = static_cast<const float*>(d_o.cpu_ptr) + (static_cast<size_t>(row) * kH + h) * kD;
+                for (int d = 0; d < kD; ++d) {
+                    const double e = std::fabs(o[d] / l - got[d]);
+                    worst = std::isfinite(got[d]) ? std::max(worst, e) : 1e9;
+                }
+            }
+        }
+        const bool ok = worst < 2e-6;
+        std::printf("[attn] splitk pos0=%d T=%d n_kv=%d win=%d causal=%u q8=%u splits=%u err=%.2e -> %s\n",
+                    c.pos0, c.T, c.n_kv, c.sw_win, c.causal, c.q8, c.n_splits, worst, ok ? "PASS" : "FAIL");
+        all_ok &= ok;
+    }
+    ctx.free_buf(d_q); ctx.free_buf(d_po); ctx.free_buf(d_pm); ctx.free_buf(d_pl); ctx.free_buf(d_o);
+    for (int i = 0; i < 2; ++i) { ctx.free_buf(d_16[i]); ctx.free_buf(d_8[i]); }
+    return all_ok;
+}
+
 } // namespace
 
 int main() {
@@ -805,6 +912,7 @@ int main() {
     ok &= test_fd_gemv(ctx);
     ok &= test_dflash_selector(ctx);
     ok &= test_flash_attn_prefill_noncausal(ctx);
+    ok &= test_splitk_attention(ctx);
     std::printf("=== GLIMMER_METAL_TESTS: %s ===\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;
 }

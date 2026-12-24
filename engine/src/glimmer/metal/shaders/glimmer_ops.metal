@@ -311,28 +311,23 @@ kernel void k_qk_norm_rope_kv(
     }
 }
 
-// Helper to load 4 contiguous elements (at lane*4 .. lane*4+3) of K or V for head_dim=128
+// Helper to load 4 contiguous elements (at lane*4 .. lane*4+3) of K or V for head_dim=128. One vector load per lane:
+// on Apple7/8 a scalar load costs as much as a vector one.
 static inline float4 load_kv4(device const uchar* cache, ulong phys_tok, uint kvh,
                               uint n_kv, uint head_dim, uint lane, uint kv_is_q8) {
     if (kv_is_q8 == 0u) {
-        device const half* ch = (device const half*)cache;
-        const ulong off = (phys_tok * n_kv + kvh) * head_dim + (lane << 2);
-        return float4(ch[off], ch[off + 1u], ch[off + 2u], ch[off + 3u]);
-    } else {
-        const uint nv = n_kv * head_dim;
-        const uint tok_stride = nv + (nv >> 5) * 2u;
-        device const char* cell = (device const char*)(cache + phys_tok * tok_stride);
-        device const half* sc = (device const half*)(cache + phys_tok * tok_stride + nv);
-        const uint base_el = kvh * head_dim + (lane << 2);
-        const float d = float(sc[base_el >> 5]);
-        return float4(float(cell[base_el]), float(cell[base_el + 1u]),
-                      float(cell[base_el + 2u]), float(cell[base_el + 3u])) * d;
+        return float4(((device const half4*)cache)[(((phys_tok * n_kv + kvh) * head_dim) >> 2) + lane]);
     }
+    const uint nv = n_kv * head_dim;
+    device const uchar* cell = cache + phys_tok * (nv + (nv >> 5) * 2u);
+    const uint base_el = kvh * head_dim + (lane << 2);
+    return float4(*(device const char4*)(cell + base_el)) * float(((device const half*)(cell + nv))[base_el >> 5]);
 }
 
 // ---- 4. Split-K Online-Softmax FlashDecoding (T=1..16, Solo & DFlash-2, FP16 & Q8_0 KV) ----
-// Stage 1: Grid = (n_head, T, n_splits), TG = 128 threads (4 simdgroups cooperating on KV positions).
-// Each simdgroup handles stride-4 KV positions with exact online softmax; final TG merge writes 1 partial!
+// Stage 1: Grid = (n_head / 4, T, n_splits), TG = 128 threads (4 simdgroups cooperating on KV positions).
+// Each simdgroup handles stride-4 KV positions with exact online softmax for 4 query heads of one KV head (GQA-16 /
+// GQA-4), which share the loads of K and V; final TG merge writes 1 partial per head!
 struct AttnArgs {
     int pos0;         // start pos for causal, or total kv_len for non-causal DFlash-2
     uint T;
@@ -360,10 +355,11 @@ kernel void k_gqa_splitk_s1(
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
 
-    const uint h = tg.x;
+    constexpr int NQ = 4;
+    const uint h0 = tg.x * uint(NQ);
     const uint row = tg.y;
     const uint sp = tg.z;
-    const uint kv_h = h / (a.n_head / a.n_kv);
+    const uint kv_h = h0 / (a.n_head / a.n_kv);
 
     const int q_pos = a.pos0 + int(row);
     const int k_end = (a.causal != 0u) ? (q_pos + 1) : a.pos0;
@@ -374,63 +370,77 @@ kernel void k_gqa_splitk_s1(
     const int t0 = k_beg + int(sp) * chunk;
     const int t1 = min(k_end, t0 + chunk);
 
-    device const float4* qr4 = (device const float4*)(q + (ulong(row) * a.n_head + h) * a.head_dim);
-    const float4 qv = qr4[lane]; // 32 lanes * 4 = 128 dims!
-
-    float m_max = -INFINITY;
-    float l_sum = 0.0f;
-    float4 o_acc = float4(0.0f);
+    constexpr float kEmpty = -1e30f; // running maximum of a head that has seen no position yet: exp(kEmpty - m) = 0
+    device const float4* qr4 = (device const float4*)(q + (ulong(row) * a.n_head + h0) * a.head_dim);
+    float4 qv[NQ]; // 32 lanes * 4 = 128 dims!
+    float4 o_acc[NQ];
+    float m_max[NQ];
+    float l_sum[NQ];
+    for (int j = 0; j < NQ; ++j) {
+        qv[j] = qr4[uint(j) * (a.head_dim >> 2) + uint(lane)];
+        o_acc[j] = float4(0.0f);
+        m_max[j] = kEmpty;
+        l_sum[j] = 0.0f;
+    }
 
     for (int t = t0 + int(sg); t < t1; t += 4) {
         const ulong phys_tok = ulong(sw_slot(t, a.kv_cap));
         const float4 kv = load_kv4(cache_k, phys_tok, kv_h, a.n_kv, a.head_dim, uint(lane), a.kv_is_q8);
-        float dot = kv.x * qv.x + kv.y * qv.y + kv.z * qv.z + kv.w * qv.w;
-        dot = simd_sum(dot);
-        const float s = dot * a.scale;
-
-        const float m_new = max(m_max, s);
-        const float alpha = (m_max == -INFINITY) ? 0.0f : exp(m_max - m_new);
-        const float p = exp(s - m_new);
-        l_sum = l_sum * alpha + p;
-        m_max = m_new;
-
+        float s[NQ];
+        bool grow = false;
+        for (int j = 0; j < NQ; ++j) {
+            s[j] = simd_sum(dot(kv, qv[j])) * a.scale;
+            grow = grow || s[j] > m_max[j];
+        }
+        if (grow) { // rare after the first few positions
+            for (int j = 0; j < NQ; ++j) {
+                const float m_new = max(m_max[j], s[j]);
+                const float alpha = exp(m_max[j] - m_new);
+                l_sum[j] *= alpha;
+                o_acc[j] *= alpha;
+                m_max[j] = m_new;
+            }
+        }
         const float4 vv = load_kv4(cache_v, phys_tok, kv_h, a.n_kv, a.head_dim, uint(lane), a.kv_is_q8);
-        o_acc = o_acc * alpha + vv * p;
+        for (int j = 0; j < NQ; ++j) {
+            const float p = exp(s[j] - m_max[j]);
+            l_sum[j] += p;
+            o_acc[j] = fma(vv, p, o_acc[j]);
+        }
     }
 
     // Merge the 4 simdgroups inside the threadgroup
-    threadgroup float sg_m[4];
-    threadgroup float sg_l[4];
-    threadgroup float4 sg_o[4 * 32];
-    if (lane == 0) {
-        sg_m[sg] = m_max;
-        sg_l[sg] = l_sum;
+    threadgroup float sg_m[4 * NQ];
+    threadgroup float sg_l[4 * NQ];
+    threadgroup float4 sg_o[4 * NQ * 32];
+    for (int j = 0; j < NQ; ++j) {
+        const uint i = uint(sg) * uint(NQ) + uint(j);
+        if (lane == 0) {
+            sg_m[i] = m_max[j];
+            sg_l[i] = l_sum[j];
+        }
+        sg_o[i * 32u + uint(lane)] = o_acc[j];
     }
-    sg_o[uint(sg) * 32u + uint(lane)] = o_acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (sg == 0) {
-        float gm = -INFINITY;
-        for (uint s = 0; s < 4u; ++s) gm = max(gm, sg_m[s]);
-        float gl = 0.0f;
-        float4 go = float4(0.0f);
-        if (gm != -INFINITY) {
-            for (uint s = 0; s < 4u; ++s) {
-                if (sg_m[s] != -INFINITY) {
-                    const float w = exp(sg_m[s] - gm);
-                    gl += sg_l[s] * w;
-                    go += sg_o[s * 32u + uint(lane)] * w;
-                }
-            }
-        }
-        const ulong base_sp = (ulong(row) * a.n_head + h) * a.n_splits + sp;
-        if (lane == 0) {
-            part_m[base_sp] = gm;
-            part_l[base_sp] = gl;
-        }
-        device float4* dst_o = (device float4*)(part_o + base_sp * a.head_dim);
-        dst_o[lane] = go;
+    const uint j = uint(sg); // each simdgroup merges one head
+    float gm = kEmpty;
+    for (uint s = 0; s < 4u; ++s) gm = max(gm, sg_m[s * uint(NQ) + j]);
+    float gl = 0.0f;
+    float4 go = float4(0.0f);
+    for (uint s = 0; s < 4u; ++s) {
+        const uint i = s * uint(NQ) + j;
+        const float w = exp(sg_m[i] - gm);
+        gl += sg_l[i] * w;
+        go += sg_o[i * 32u + uint(lane)] * w;
     }
+    const ulong base_sp = (ulong(row) * a.n_head + h0 + j) * a.n_splits + sp;
+    if (lane == 0) {
+        part_m[base_sp] = gm;
+        part_l[base_sp] = gl;
+    }
+    device float4* dst_o = (device float4*)(part_o + base_sp * a.head_dim);
+    dst_o[lane] = go;
 }
 
 // Stage 2: Reduce n_splits partials -> attn_out[T, n_head, head_dim].
@@ -448,23 +458,18 @@ kernel void k_gqa_splitk_s2(
     const uint row = tg.y;
     const ulong base_sp = (ulong(row) * a.n_head + h) * a.n_splits;
 
-    float gm = -INFINITY;
-    for (uint s = 0; s < a.n_splits; ++s) {
+    float gm = part_m[base_sp];
+    for (uint s = 1; s < a.n_splits; ++s) {
         gm = max(gm, part_m[base_sp + s]);
     }
 
     float gl = 0.0f;
     float4 go = float4(0.0f);
-    if (gm != -INFINITY) {
-        for (uint s = 0; s < a.n_splits; ++s) {
-            const float ms = part_m[base_sp + s];
-            if (ms != -INFINITY) {
-                const float w = exp(ms - gm);
-                gl += part_l[base_sp + s] * w;
-                device const float4* po = (device const float4*)(part_o + (base_sp + s) * a.head_dim);
-                go += po[lane] * w;
-            }
-        }
+    for (uint s = 0; s < a.n_splits; ++s) { // a split without positions has weight 0, sum 0 and a maximum of -1e30
+        const float w = exp(part_m[base_sp + s] - gm);
+        gl += part_l[base_sp + s] * w;
+        device const float4* po = (device const float4*)(part_o + (base_sp + s) * a.head_dim);
+        go += po[lane] * w;
     }
 
     const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
