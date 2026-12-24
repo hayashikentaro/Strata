@@ -22,15 +22,19 @@
 
 namespace strata::glimmer {
 
-// Bijective SplitMix64 hash -> deterministic i.i.d. Uniform(0, 1) in (2^-53, 1.0).
-inline double exp_race_u(uint64_t seed, uint64_t abs_pos, uint32_t token_id) noexcept {
+// Bijective SplitMix64 hash -> deterministic i.i.d. odd 53-bit integer; exp_race_u is this value * 2^-53.
+inline uint64_t exp_race_mant(uint64_t seed, uint64_t abs_pos, uint32_t token_id) noexcept {
     uint64_t z = seed + abs_pos * 0x9e3779b97f4a7c15ULL +
                  static_cast<uint64_t>(token_id) * 0xbf58476d1ce4e5b9ULL;
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
     z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
     z ^= (z >> 31);
-    const uint64_t mant = (z >> 11) | 1ULL;
-    return static_cast<double>(mant) * (1.0 / static_cast<double>(1ULL << 53));
+    return (z >> 11) | 1ULL;
+}
+
+// Deterministic i.i.d. Uniform(0, 1) in (2^-53, 1.0).
+inline double exp_race_u(uint64_t seed, uint64_t abs_pos, uint32_t token_id) noexcept {
+    return static_cast<double>(exp_race_mant(seed, abs_pos, token_id)) * (1.0 / static_cast<double>(1ULL << 53));
 }
 
 // Exact Exponential-Race draw over filtered probability distribution (id, p).
@@ -55,6 +59,89 @@ inline int32_t exp_race_draw(const std::vector<std::pair<int32_t, float>>& dist,
         }
     }
     if (out_p) *out_p = best_p;
+    return best_id;
+}
+
+// Largest non-NaN value of a logit row, -inf if there is none. The lanes are independent, so compilers vectorize it.
+inline float logit_row_max(const float* lg, int n) noexcept {
+    constexpr int kLanes = 32;
+    float m[kLanes];
+    for (float& x : m) x = -std::numeric_limits<float>::infinity();
+    int v = 0;
+    for (; v + kLanes <= n; v += kLanes) {
+        for (int j = 0; j < kLanes; ++j) m[j] = lg[v + j] > m[j] ? lg[v + j] : m[j];
+    }
+    for (; v < n; ++v) m[0] = lg[v] > m[0] ? lg[v] : m[0];
+    for (int w = kLanes / 2; w > 0; w /= 2) {
+        for (int j = 0; j < w; ++j) m[j] = m[j + w] > m[j] ? m[j + w] : m[j];
+    }
+    return m[0];
+}
+
+// The k largest entries of a logit row that are >= min_thresh (fewer if there are not k), largest first, lower id first
+// on a tie. NaN never qualifies. A block without an entry above the k-th best so far costs one vectorized comparison.
+inline void logit_row_top_k(const float* lg, int n, int k, float min_thresh,
+                            std::vector<std::pair<float, int32_t>>& out) {
+    const auto better = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+        return a.first > b.first || (a.first == b.first && a.second < b.second);
+    };
+    out.clear();
+    if (k <= 0) return;
+    const size_t cap = static_cast<size_t>(k);
+    out.reserve(cap < static_cast<size_t>(n) ? cap : static_cast<size_t>(n));
+    constexpr int kBlock = 32;
+    for (int b = 0; b < n; b += kBlock) {
+        const int e = n - b < kBlock ? n : b + kBlock;
+        if (out.size() == cap) {
+            const float worst = out.front().first; // a heap with the worst kept entry in front
+            int hit = 0;
+            for (int v = b; v < e; ++v) hit |= static_cast<int>(lg[v] > worst);
+            if (hit == 0) continue;
+        }
+        for (int v = b; v < e; ++v) {
+            if (!(lg[v] >= min_thresh)) continue;
+            if (out.size() == cap) {
+                if (!(lg[v] > out.front().first)) continue; // an equal value has a higher id here, so it loses
+                std::pop_heap(out.begin(), out.end(), better);
+                out.pop_back();
+            }
+            out.emplace_back(lg[v], static_cast<int32_t>(v));
+            std::push_heap(out.begin(), out.end(), better);
+        }
+    }
+    std::sort_heap(out.begin(), out.end(), better);
+}
+
+// Exponential-race draw over softmax(lg * inv_t) restricted to lg >= min_thresh, for a whole vocabulary row whose
+// finite maximum is max_v: the token with the largest ln(u) / p, lowest id on a tie. The softmax normalizer scales all
+// scores alike and is left out. ln(u) <= u - 1, so an entry can beat the best score so far only if
+// 1 - u < -best * p. With p bounded by the largest logit of its block, the hash alone rules out nearly every entry,
+// and only a few hundred of them need an exponential and a logarithm.
+inline int32_t exp_race_draw_row(const float* lg, int n, float max_v, float inv_t, float min_thresh,
+                                 uint64_t seed, uint64_t abs_pos) noexcept {
+    constexpr int kBlock = 32;
+    constexpr double kOne = static_cast<double>(1ULL << 53);
+    int32_t best_id = 0;
+    double best = -1e300;
+    for (int b = 0; b < n; b += kBlock) {
+        const int e = n - b < kBlock ? n : b + kBlock;
+        const float top = logit_row_max(lg + b, e - b);
+        if (top < min_thresh) continue;
+        // In units of 2^-53. The margin covers the rounding of exp, log and the products.
+        const double reach = -best * static_cast<double>(std::exp((top - max_v) * inv_t)) * (1.0 + 1e-6) * kOne + 2.0;
+        const uint64_t mant_min = reach < kOne ? (1ULL << 53) - static_cast<uint64_t>(std::ceil(reach)) : 0ULL;
+        for (int v = b; v < e; ++v) {
+            const uint64_t mant = exp_race_mant(seed, abs_pos, static_cast<uint32_t>(v));
+            if (mant <= mant_min || !(lg[v] >= min_thresh)) continue; // the second test also skips NaN
+            const double p = static_cast<double>(std::exp((lg[v] - max_v) * inv_t));
+            if (p <= 0.0) continue;
+            const double sc = std::log(static_cast<double>(mant) / kOne) / p;
+            if (sc > best) {
+                best = sc;
+                best_id = v;
+            }
+        }
+    }
     return best_id;
 }
 

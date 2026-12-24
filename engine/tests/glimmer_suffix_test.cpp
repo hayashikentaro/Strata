@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -634,10 +635,101 @@ void test_boundaries_and_failure_safety() {
     assert(p1.width == 1 && p1.ids.size() == 1 && p1.ids[0] == 6);
 }
 
+// logit_row_top_k against a full sort.
+void test_row_top_k() {
+    const float inf = std::numeric_limits<float>::infinity();
+    uint64_t rs = 0x7654321ULL;
+    auto rnd = [&rs]() {
+        rs = strata::glimmer::detail::mix64(rs + 0x9e3779b97f4a7c15ULL);
+        return static_cast<double>(rs >> 11) / static_cast<double>(1ULL << 53);
+    };
+    const auto better = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+        return a.first > b.first || (a.first == b.first && a.second < b.second);
+    };
+    std::vector<std::pair<float, int32_t>> got;
+    for (int c = 0; c < 4000; ++c) {
+        const int n = 1 + static_cast<int>(rnd() * 900.0);
+        const int k = c % 7 == 0 ? 1 : static_cast<int>(rnd() * 200.0);
+        const float min_thresh = c % 3 == 0 ? 1.0f : -inf;
+        std::vector<float> lg(static_cast<size_t>(n));
+        for (float& x : lg) x = static_cast<float>(rnd() * 20.0 - 10.0);
+        if (c % 2 == 0) for (float& x : lg) x = std::round(x); // many ties
+        if (c % 5 == 0) for (float& x : lg) if (rnd() < 0.3) x = rnd() < 0.5 ? std::nanf("") : -inf;
+        if (c % 11 == 0) std::sort(lg.begin(), lg.end(), [](float a, float b) { return !std::isnan(a) && (std::isnan(b) || a < b); });
+        std::vector<std::pair<float, int32_t>> want;
+        for (int v = 0; v < n; ++v) {
+            if (lg[static_cast<size_t>(v)] >= min_thresh) want.emplace_back(lg[static_cast<size_t>(v)], v);
+        }
+        std::sort(want.begin(), want.end(), better);
+        if (want.size() > static_cast<size_t>(k)) want.resize(static_cast<size_t>(k));
+        strata::glimmer::logit_row_top_k(lg.data(), n, k, min_thresh, got);
+        assert(got == want);
+    }
+    std::printf("logit_row_top_k: 4000 rows match a full sort\n");
+}
+
+// exp_race_draw_row / logit_row_max against the plain definition: score every entry with ln(u) / p, lowest id wins a tie.
+void test_exp_race_row() {
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    uint64_t rs = 0x1234567ULL;
+    auto rnd = [&rs]() { // uniform in [0, 1)
+        rs = strata::glimmer::detail::mix64(rs + 0x9e3779b97f4a7c15ULL);
+        return static_cast<double>(rs >> 11) / static_cast<double>(1ULL << 53);
+    };
+    int from_tail = 0;
+    for (int c = 0; c < 6000; ++c) {
+        const bool heavy_tail = c % 15 == 14; // one high entry, the rest 12..14 scaled logits below it: ~15 % of the mass
+        const int n = heavy_tail ? 60000 : 1 + static_cast<int>(rnd() * 700.0);
+        const float spread = std::vector<float>{0.5f, 3.0f, 10.0f, 40.0f}[static_cast<size_t>(rnd() * 4.0)];
+        const float temp = std::vector<float>{1e-5f, 0.1f, 0.7f, 1.0f, 3.0f, 100.0f}[static_cast<size_t>(rnd() * 6.0)];
+        std::vector<float> lg(static_cast<size_t>(n));
+        for (float& x : lg) x = static_cast<float>((rnd() + rnd() + rnd() - 1.5) * spread + 4.0);
+        if (c % 3 == 0) for (float& x : lg) x = std::round(x); // many ties
+        if (c % 5 == 0) for (float& x : lg) if (rnd() < 0.2) x = rnd() < 0.5 ? nan : -inf;
+        if (c % 97 == 0) for (float& x : lg) x = -inf;
+        if (heavy_tail) {
+            for (float& x : lg) x = 20.0f - static_cast<float>(12.0 + 2.0 * rnd()) * temp;
+            lg[static_cast<size_t>(rnd() * n)] = 20.0f;
+        }
+
+        float max_v = -inf;
+        for (float x : lg) if (!std::isnan(x) && x > max_v) max_v = x;
+        const float got_max = strata::glimmer::logit_row_max(lg.data(), n);
+        assert(got_max == max_v);
+        if (!std::isfinite(max_v)) continue;
+
+        const float inv_t = 1.0f / std::max(1e-5f, temp);
+        const float min_p = c % 4 == 1 ? 0.05f : (c % 4 == 2 ? 1e-7f : 0.0f);
+        const float min_thresh = min_p > 0.0f ? max_v + std::log(min_p) / inv_t : -inf;
+        double sum = 0.0;
+        for (float x : lg) if (!std::isnan(x) && x >= min_thresh) sum += static_cast<double>(std::exp((x - max_v) * inv_t));
+        const double inv_sum = 1.0 / sum;
+        const uint64_t seed = static_cast<uint64_t>(rnd() * 1e15), pos = static_cast<uint64_t>(rnd() * 32768.0);
+        int32_t want = -1;
+        double best = -1e300;
+        for (int v = 0; v < n; ++v) {
+            const float x = lg[static_cast<size_t>(v)];
+            if (std::isnan(x) || x < min_thresh) continue;
+            const double p = static_cast<double>(std::exp((x - max_v) * inv_t)) * inv_sum;
+            if (p <= 0.0) continue;
+            const double sc = std::log(strata::glimmer::exp_race_u(seed, pos, static_cast<uint32_t>(v))) / p;
+            if (sc > best) { best = sc; want = v; }
+        }
+        const int32_t got = strata::glimmer::exp_race_draw_row(lg.data(), n, max_v, inv_t, min_thresh, seed, pos);
+        assert(got == want);
+        from_tail += lg[static_cast<size_t>(got)] < max_v - 12.0f / inv_t ? 1 : 0;
+    }
+    assert(from_tail > 20);
+    std::printf("exp_race_draw_row: 6000 rows match the plain definition (%d drawn from the tail)\n", from_tail);
+}
+
 } // namespace
 
 int main() {
     test_exp_race_helpers();
+    test_exp_race_row();
+    test_row_top_k();
     test_adaptive_width_buckets();
     test_const_peek_commit_and_wide_gating();
     test_hysteresis_and_table_b_3gram();
