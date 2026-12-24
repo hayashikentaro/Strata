@@ -902,8 +902,9 @@ kernel void k_gemv_swiglu_pair(
 // A code masked in place inside the low 10 bits of a 16-bit word and read as a half is the half denormal
 // code * 2^(pos - 24). Half -> float is lossless, so the code feeds a float fma directly: one AND + one fma per
 // weight and no int -> float conversion. The factor 2^(24 - pos) goes into the block scale.
-// A load costs Apple7/8 as much as ~16 ALU operations whatever its width, so each lane owns a whole 32-weight
-// sub-block, reads its codes in one load and the superblock's scales in another, and all rows of a simdgroup share X.
+// Loads are the expensive part on Apple7/8, by the number of 64-byte lines a simdgroup touches rather than by width. So
+// each lane owns a whole 32-weight sub-block and reads its codes in one load and the superblock's scales in another,
+// and all rows of a simdgroup share X.
 // In these kernels NTOK_FC is the number of rows per simdgroup (n_out must be a multiple of it).
 //
 // X comes in lane order: within 128 values, the 4-value pieces of sub-blocks 0-3 alternate. The four lanes of a quad,
