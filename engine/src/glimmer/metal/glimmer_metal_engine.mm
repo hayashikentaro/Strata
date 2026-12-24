@@ -266,18 +266,19 @@ inline uint32_t metal_repack_row_bytes(int qt, int n_in) noexcept {
 }
 
 // T=1 field-denormal kernels (k_gemv_fd, k_gemv_swiglu_fd): rows per simdgroup and simdgroups per threadgroup, the
-// fastest of {2,4,8} x {1,2,4,8} on M1 Pro and M2 Max. More rows share the loads of X until the decode of the
-// non-linear codes (IQ2/IQ3_XXS/IQ4) runs out of registers.
+// best compromise over the matrix shapes of {2,4,8} x {1,2,4} on M1 Pro and M2 Max. More rows share the loads of X,
+// fewer leave registers for more simdgroups in flight.
 struct FdShape {
     int rows = 0; // 0 = type not covered
     int sgs = 0;
 };
 
-inline FdShape metal_fd_shape(int qt, int n_in, int n_out) noexcept {
+inline FdShape metal_fd_shape(int qt, int n_in, int n_out, int apple_family) noexcept {
     FdShape f;
     switch (qt) {
-        case 10: case 12: case 50: case 52: case 55: f = {8, 4}; break;
-        case 51: case 53: f = {4, 2}; break;
+        case 10: case 12: case 51: case 52: case 55: f = {4, 2}; break;
+        case 50: f = {8, 4}; break;
+        case 53: f = {apple_family <= 7 ? 4 : 2, 2}; break;
         case 23: f = {2, 2}; break;
         default: return {};
     }
@@ -286,11 +287,10 @@ inline FdShape metal_fd_shape(int qt, int n_in, int n_out) noexcept {
     return f;
 }
 
-inline int metal_fd_pair_rows(int qt_gate, int qt_up, int n_in, int n_out) noexcept {
-    if (metal_fd_shape(qt_gate, n_in, n_out).rows == 0 || metal_fd_shape(qt_up, n_in, n_out).rows == 0) return 0;
-    const auto linear = [](int qt) { return qt == 10 || qt == 52 || qt == 55; };
-    const int rows = (linear(qt_gate) && linear(qt_up)) ? 4 : 2;
-    return (n_out % rows == 0) ? rows : 0;
+constexpr int kFdPairRows = 2; // of each matrix per simdgroup in k_gemv_swiglu_fd, with 2 simdgroups per threadgroup
+
+inline bool metal_fd_pair_covered(int qt_gate, int qt_up, int n_in, int n_out) noexcept {
+    return (n_out & 127) == 0 && metal_fd_shape(qt_gate, n_in, n_out, 0).rows > 0 && metal_fd_shape(qt_up, n_in, n_out, 0).rows > 0;
 }
 
 inline bool metal_supports_tile_q816(int src_qt) noexcept {
@@ -542,6 +542,7 @@ struct GlimmerEngine::Impl {
     MetalBuf tok_ids_buf;
     MetalBuf res_buf;
     MetalBuf x_norm_buf;
+    MetalBuf x_lane_buf, ffn_lane_buf; // T=1: the input of the next matrix once more, in the lane order k_gemv_fd reads
     MetalBuf q_buf, k_buf, v_buf, attn_gate_buf, attn_out_buf, branch_buf;
     MetalBuf ffn_g_buf, ffn_u_buf;
     MetalBuf x_f16_buf;     // [(max_work_T + 32), max_in_dim] half scratch for k_mm_sg & MPS
@@ -925,6 +926,8 @@ struct GlimmerEngine::Impl {
         branch_buf    = ctx.alloc_shared(T * H * sizeof(float));
         ffn_g_buf     = ctx.alloc_shared(T * I * sizeof(float));
         ffn_u_buf     = ctx.alloc_shared(T * I * sizeof(float));
+        x_lane_buf    = ctx.alloc_shared(((std::max(H, Q) + 127u) & ~size_t{127u}) * sizeof(float));
+        ffn_lane_buf  = ctx.alloc_shared(((I + 127u) & ~size_t{127u}) * sizeof(float));
 
         const size_t max_in_dim = std::max(I, df_cfg.enabled ? (df_cfg.target_layers.size() * H) : H);
         x_f16_buf = ctx.alloc_shared((T + 32u) * max_in_dim * sizeof(uint16_t));
@@ -1195,6 +1198,10 @@ struct GlimmerEngine::Impl {
                  "k_softcap_scale", "k_argmax_rows"}) {
             ctx.get_pso(name);
         }
+        if (use_fd_gemv) {
+            ctx.get_pso("k_lane_copy");
+            ctx.get_pso("k_attn_gate_mul_lanes");
+        }
         ctx.get_pso_fc1("k_gather_embed", tok_embd.qtype);
 
         // Warm all unique weight qtypes present in loaded model
@@ -1211,11 +1218,12 @@ struct GlimmerEngine::Impl {
             if (!use_fd_gemv) continue;
             for (const MetalMat* m : std::initializer_list<const MetalMat*>{
                      &lw.wq, &lw.wk, &lw.wv, &lw.wgate, &lw.wo, &lw.wffn_down, &output_weight}) {
-                const FdShape fd = metal_fd_shape(m->qtype, m->n_in, m->n_out);
+                const FdShape fd = metal_fd_shape(m->qtype, m->n_in, m->n_out, ctx.caps().apple_family);
                 if (fd.rows > 0) ctx.get_pso_fc3("k_gemv_fd", m->qtype, 0, fd.rows);
             }
-            const int rows = metal_fd_pair_rows(lw.wffn_gate.qtype, lw.wffn_up.qtype, lw.wffn_gate.n_in, lw.wffn_gate.n_out);
-            if (rows > 0) ctx.get_pso_fc3("k_gemv_swiglu_fd", lw.wffn_gate.qtype, lw.wffn_up.qtype, rows);
+            if (metal_fd_pair_covered(lw.wffn_gate.qtype, lw.wffn_up.qtype, lw.wffn_gate.n_in, lw.wffn_gate.n_out)) {
+                ctx.get_pso_fc3("k_gemv_swiglu_fd", lw.wffn_gate.qtype, lw.wffn_up.qtype, kFdPairRows);
+            }
         }
         if (df_cfg.enabled) {
             for (const char* name : {
@@ -1289,7 +1297,8 @@ struct GlimmerEngine::Impl {
 
     void enc_project(const MetalMat& W, const MetalBuf& X, size_t x_byte_off,
                      const MetalBuf& Y, size_t y_byte_off, int T,
-                     bool force_mm = false, bool reuse_x_f16 = false, const char* prof_tag = nullptr) {
+                     bool force_mm = false, bool reuse_x_f16 = false, const char* prof_tag = nullptr,
+                     const MetalBuf* x_lanes = nullptr) { // T=1: X in lane order, if there is such a copy
         const bool do_prof = prof_ops && !prof_ops_done && prof_tag != nullptr && T >= 8 && T <= 64;
         double prof_t0 = 0.0;
         if (do_prof) {
@@ -1422,13 +1431,13 @@ struct GlimmerEngine::Impl {
             return;
         }
 
-        if (use_fd_gemv && !force_mm && T == 1) {
-            const FdShape fd = metal_fd_shape(W.qtype, W.n_in, W.n_out);
+        if (use_fd_gemv && x_lanes && !force_mm && T == 1) {
+            const FdShape fd = metal_fd_shape(W.qtype, W.n_in, W.n_out, ctx.caps().apple_family);
             if (fd.rows > 0) {
                 id<MTLComputeCommandEncoder> enc = ctx.encoder();
                 [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc3("k_gemv_fd", W.qtype, 0, fd.rows))];
                 [enc setBuffer:MetalCtx::as_buf(W.buf) offset:0 atIndex:0];
-                [enc setBuffer:MetalCtx::as_buf(X) offset:x_byte_off atIndex:1];
+                [enc setBuffer:MetalCtx::as_buf(*x_lanes) offset:0 atIndex:1];
                 [enc setBuffer:MetalCtx::as_buf(Y) offset:y_byte_off atIndex:2];
                 [enc setBytes:&a length:sizeof(a) atIndex:3];
                 const NSUInteger tg_rows = static_cast<NSUInteger>(fd.rows * fd.sgs);
@@ -1553,13 +1562,15 @@ struct GlimmerEngine::Impl {
         prof_finish();
     }
 
+    // With x_lanes and y_lanes (T=1 only), reads X in lane order and writes Y in both orders.
     void enc_swiglu_pair_gemv(const MetalMat& Wg, const MetalMat& Wu,
-                              const MetalBuf& X, const MetalBuf& Y, int T) {
+                              const MetalBuf& X, const MetalBuf& Y, int T,
+                              const MetalBuf* x_lanes = nullptr, const MetalBuf* y_lanes = nullptr) {
         id<MTLComputeCommandEncoder> enc = ctx.encoder();
-        const int fd_rows = (use_fd_gemv && T == 1) ? metal_fd_pair_rows(Wg.qtype, Wu.qtype, Wg.n_in, Wg.n_out) : 0;
+        const bool fd = x_lanes && y_lanes && metal_fd_pair_covered(Wg.qtype, Wu.qtype, Wg.n_in, Wg.n_out);
         id<MTLComputePipelineState> pso = MetalCtx::as_pso(
-            fd_rows > 0 ? ctx.get_pso_fc3("k_gemv_swiglu_fd", Wg.qtype, Wu.qtype, fd_rows)
-                        : ctx.get_pso_fc3("k_gemv_swiglu_pair", Wg.qtype, Wu.qtype, T));
+            fd ? ctx.get_pso_fc3("k_gemv_swiglu_fd", Wg.qtype, Wu.qtype, kFdPairRows)
+               : ctx.get_pso_fc3("k_gemv_swiglu_pair", Wg.qtype, Wu.qtype, T));
         SwigluMatArgs a{};
         a.n_in = static_cast<uint32_t>(Wg.n_in);
         a.n_out = static_cast<uint32_t>(Wg.n_out);
@@ -1573,11 +1584,12 @@ struct GlimmerEngine::Impl {
         [enc setComputePipelineState:pso];
         [enc setBuffer:MetalCtx::as_buf(Wg.buf) offset:0 atIndex:0];
         [enc setBuffer:MetalCtx::as_buf(Wu.buf) offset:0 atIndex:1];
-        [enc setBuffer:MetalCtx::as_buf(X) offset:0 atIndex:2];
+        [enc setBuffer:MetalCtx::as_buf(fd ? *x_lanes : X) offset:0 atIndex:2];
         [enc setBuffer:MetalCtx::as_buf(Y) offset:0 atIndex:3];
         [enc setBytes:&a length:sizeof(a) atIndex:4];
-        if (fd_rows > 0) { // 2 simdgroups per threadgroup
-            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((Wg.n_out + 2 * fd_rows - 1) / (2 * fd_rows)), 1, 1)
+        if (fd) {
+            [enc setBuffer:MetalCtx::as_buf(*y_lanes) offset:0 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(Wg.n_out / (2 * kFdPairRows)), 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             return;
         }
@@ -1585,6 +1597,16 @@ struct GlimmerEngine::Impl {
         [enc setThreadgroupMemoryLength:tg_iq_bytes(Wg.qtype) atIndex:0];
         const NSUInteger gx = static_cast<NSUInteger>((Wg.n_out + 3) / 4);
         [enc dispatchThreadgroups:MTLSizeMake(gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (y_lanes) enc_lane_copy(Y, 0, *y_lanes, Wg.n_out);
+    }
+
+    // One row of n values into lane order.
+    void enc_lane_copy(const MetalBuf& x, size_t x_byte_off, const MetalBuf& lanes, int n) {
+        id<MTLComputeCommandEncoder> enc = ctx.encoder();
+        [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso("k_lane_copy"))];
+        [enc setBuffer:MetalCtx::as_buf(x) offset:x_byte_off atIndex:0];
+        [enc setBuffer:MetalCtx::as_buf(lanes) offset:0 atIndex:1];
+        [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(n >> 2), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
     void enc_gather_embed(const MetalBuf& ids, const MetalBuf& dst, int T, bool rms_norm, float eps) {
@@ -1623,10 +1645,11 @@ struct GlimmerEngine::Impl {
     void enc_residual_rmsnorm(const MetalBuf& res, const MetalBuf& branch,
                               const MetalBuf& post_w, const MetalBuf& next_w,
                               const MetalBuf& out_norm, int T, int H,
-                              float post_eps, float pre_eps, bool do_next_norm) {
+                              float post_eps, float pre_eps, bool do_next_norm,
+                              const MetalBuf* out_lanes = nullptr) { // T=1: out_norm again, in lane order
         id<MTLComputeCommandEncoder> enc = ctx.encoder();
         id<MTLComputePipelineState> pso = MetalCtx::as_pso(ctx.get_pso("k_residual_rmsnorm"));
-        ResRmsNormArgs a{static_cast<uint32_t>(H), post_eps, pre_eps, do_next_norm ? 1u : 0u};
+        ResRmsNormArgs a{static_cast<uint32_t>(H), post_eps, pre_eps, do_next_norm ? (out_lanes ? 3u : 1u) : 0u};
         [enc setComputePipelineState:pso];
         [enc setBuffer:MetalCtx::as_buf(res) offset:0 atIndex:0];
         [enc setBuffer:MetalCtx::as_buf(branch) offset:0 atIndex:1];
@@ -1634,6 +1657,7 @@ struct GlimmerEngine::Impl {
         [enc setBuffer:MetalCtx::as_buf(next_w) offset:0 atIndex:3];
         [enc setBuffer:MetalCtx::as_buf(out_norm) offset:0 atIndex:4];
         [enc setBytes:&a length:sizeof(a) atIndex:5];
+        [enc setBuffer:MetalCtx::as_buf(out_lanes ? *out_lanes : out_norm) offset:0 atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(T), 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
@@ -1741,8 +1765,17 @@ struct GlimmerEngine::Impl {
         }
     }
 
-    void enc_attn_gate_mul(const MetalBuf& out, const MetalBuf& gate, int total) {
+    void enc_attn_gate_mul(const MetalBuf& out, const MetalBuf& gate, int total,
+                           const MetalBuf* out_lanes = nullptr) { // T=1: the result again, in lane order
         id<MTLComputeCommandEncoder> enc = ctx.encoder();
+        if (out_lanes) {
+            [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso("k_attn_gate_mul_lanes"))];
+            [enc setBuffer:MetalCtx::as_buf(out) offset:0 atIndex:0];
+            [enc setBuffer:MetalCtx::as_buf(gate) offset:0 atIndex:1];
+            [enc setBuffer:MetalCtx::as_buf(*out_lanes) offset:0 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(total >> 2), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            return;
+        }
         id<MTLComputePipelineState> pso = MetalCtx::as_pso(ctx.get_pso("k_attn_gate_mul"));
         const uint32_t n4 = static_cast<uint32_t>(total >> 2);
         [enc setComputePipelineState:pso];
@@ -1765,14 +1798,17 @@ struct GlimmerEngine::Impl {
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
-    void enc_emit_target_logits(int T, LogitMode mode, bool force_mm = false) {
+    // x_lanes: x_lane_buf already holds x_norm_buf in lane order (T=1).
+    void enc_emit_target_logits(int T, LogitMode mode, bool force_mm = false, bool x_lanes = false) {
         if (mode == LogitMode::None) return;
         const bool last_only = (mode == LogitMode::LastRaw || mode == LogitMode::LastGreedyArgmax);
         const bool greedy_only = (mode == LogitMode::LastGreedyArgmax || mode == LogitMode::AllGreedyArgmax);
         const int rows = last_only ? 1 : T;
         const size_t x_off = last_only ? (static_cast<size_t>(T - 1) * static_cast<size_t>(cfg.n_embd) * sizeof(float)) : 0u;
 
-        enc_project(output_weight, x_norm_buf, x_off, logits_buf, 0, rows, force_mm, false, "lm_head");
+        const bool fd = use_fd_gemv && !force_mm && rows == 1;
+        if (fd && !x_lanes) enc_lane_copy(x_norm_buf, x_off, x_lane_buf, cfg.n_embd);
+        enc_project(output_weight, x_norm_buf, x_off, logits_buf, 0, rows, force_mm, false, "lm_head", fd ? &x_lane_buf : nullptr);
 
         id<MTLComputeCommandEncoder> enc = ctx.encoder();
         if (greedy_only) {
@@ -1805,8 +1841,13 @@ struct GlimmerEngine::Impl {
         const int q_dim = cfg.n_head * cfg.head_dim;
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
         const bool compute_logits = (logit_mode != LogitMode::None);
+        // T=1: whatever computes the input of a matrix also writes it in lane order, for k_gemv_fd.
+        const bool fd = use_fd_gemv && !force_mm && T == 1;
+        const MetalBuf* const x_lanes = fd ? &x_lane_buf : nullptr;
+        const MetalBuf* const ffn_lanes = fd ? &ffn_lane_buf : nullptr;
 
         enc_rmsnorm(res_buf, layers[0].attn_norm, x_norm_buf, T, H, cfg.rms_eps);
+        if (fd) enc_lane_copy(x_norm_buf, 0, x_lane_buf, H);
 
         int tap_idx = 0;
         for (int l = 0; l < cfg.n_layers; ++l) {
@@ -1865,10 +1906,10 @@ struct GlimmerEngine::Impl {
             // For T <= 4 each is one dispatch without shared scratch, so the four may overlap on the GPU.
             const bool overlap = use_fd_gemv && !force_mm && T <= 4;
             if (overlap) ctx.begin_concurrent();
-            enc_project(lw.wq, x_norm_buf, 0, q_buf, 0, T, force_mm, false, "wq");
-            enc_project(lw.wk, x_norm_buf, 0, k_buf, 0, T, force_mm, true, "wk");
-            enc_project(lw.wv, x_norm_buf, 0, v_buf, 0, T, force_mm, true, "wv");
-            enc_project(lw.wgate, x_norm_buf, 0, attn_gate_buf, 0, T, force_mm, true, "wgate");
+            enc_project(lw.wq, x_norm_buf, 0, q_buf, 0, T, force_mm, false, "wq", x_lanes);
+            enc_project(lw.wk, x_norm_buf, 0, k_buf, 0, T, force_mm, true, "wk", x_lanes);
+            enc_project(lw.wv, x_norm_buf, 0, v_buf, 0, T, force_mm, true, "wv", x_lanes);
+            enc_project(lw.wgate, x_norm_buf, 0, attn_gate_buf, 0, T, force_mm, true, "wgate", x_lanes);
             if (overlap) ctx.end_encoder();
 
             // QK-Norm + Interleaved RoPE + KV Cache Write (note: for slot_id > 0, offset cache buffers!)
@@ -1907,28 +1948,29 @@ struct GlimmerEngine::Impl {
             enc_attention(q_buf, cache_k[static_cast<size_t>(l)], cache_v[static_cast<size_t>(l)],
                           attn_out_buf, pos0, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
                           sw_win, kv_cap, true, attn_scale, kv_q8, slot_byte_off, slot_byte_off);
-            enc_attn_gate_mul(attn_out_buf, attn_gate_buf, T * q_dim);
+            enc_attn_gate_mul(attn_out_buf, attn_gate_buf, T * q_dim, x_lanes);
 
             // Output projection + fused post_attn_norm (1e-8) + residual add + ffn_norm (1e-5)
-            enc_project(lw.wo, attn_out_buf, 0, branch_buf, 0, T, force_mm, false, "wo");
+            enc_project(lw.wo, attn_out_buf, 0, branch_buf, 0, T, force_mm, false, "wo", x_lanes);
             enc_residual_rmsnorm(res_buf, branch_buf, lw.post_attn_norm, lw.ffn_norm, x_norm_buf,
-                                 T, H, cfg.post_norm_eps, cfg.rms_eps, true);
+                                 T, H, cfg.post_norm_eps, cfg.rms_eps, true, x_lanes);
 
             // FFN (Fused mixed-type SwiGLU GEMV for T <= 4, or simdgroup_float8x8 MM + SwiGLU for T >= 5)
             if (!force_mm && T >= 1 && T <= 4 && lw.wffn_gate.qtype != 54 && lw.wffn_up.qtype != 54) {
-                enc_swiglu_pair_gemv(lw.wffn_gate, lw.wffn_up, x_norm_buf, ffn_g_buf, T);
+                enc_swiglu_pair_gemv(lw.wffn_gate, lw.wffn_up, x_norm_buf, ffn_g_buf, T, x_lanes, ffn_lanes);
             } else {
                 enc_project(lw.wffn_gate, x_norm_buf, 0, ffn_g_buf, 0, T, force_mm, false, "ffn_gate");
                 enc_project(lw.wffn_up, x_norm_buf, 0, ffn_u_buf, 0, T, force_mm, true, "ffn_up");
                 enc_swiglu_mul(ffn_g_buf, ffn_u_buf, T * I);
+                if (fd) enc_lane_copy(ffn_g_buf, 0, ffn_lane_buf, I);
             }
-            enc_project(lw.wffn_down, ffn_g_buf, 0, branch_buf, 0, T, force_mm, false, "ffn_down");
+            enc_project(lw.wffn_down, ffn_g_buf, 0, branch_buf, 0, T, force_mm, false, "ffn_down", ffn_lanes);
 
             // Fused post_ffw_norm (1e-8) + residual add + next layer attn_norm / final output_norm (1e-5)
             const MetalBuf& next_w = last_layer ? output_norm : layers[static_cast<size_t>(l + 1)].attn_norm;
             const bool do_next = (!last_layer) || compute_logits;
             enc_residual_rmsnorm(res_buf, branch_buf, lw.post_ffw_norm, next_w, x_norm_buf,
-                                 T, H, cfg.post_norm_eps, cfg.rms_eps, do_next);
+                                 T, H, cfg.post_norm_eps, cfg.rms_eps, do_next, x_lanes);
 
             // DFlash-2 tap capture
             if (is_tap_layer) {
@@ -1949,7 +1991,7 @@ struct GlimmerEngine::Impl {
         }
 
         if (compute_logits) {
-            enc_emit_target_logits(T, logit_mode, force_mm);
+            enc_emit_target_logits(T, logit_mode, force_mm, fd);
         }
         if (prof_ops && !prof_ops_done && !prof_cat.empty()) {
             prof_ops_done = true;

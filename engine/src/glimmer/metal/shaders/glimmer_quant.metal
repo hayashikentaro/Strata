@@ -905,6 +905,12 @@ kernel void k_gemv_swiglu_pair(
 // A load costs Apple7/8 as much as ~16 ALU operations whatever its width, so each lane owns a whole 32-weight
 // sub-block, reads its codes in one load and the superblock's scales in another, and all rows of a simdgroup share X.
 // In these kernels NTOK_FC is the number of rows per simdgroup (n_out must be a multiple of it).
+//
+// X comes in lane order: within 128 values, the 4-value pieces of sub-blocks 0-3 alternate. The four lanes of a quad,
+// which own those sub-blocks, then read one 64-byte line per load instead of four. Whatever computes an X writes this
+// second copy along with the plain one (k_residual_rmsnorm, k_attn_gate_mul_lanes, k_gemv_swiglu_fd, k_lane_copy).
+static inline uint fd_lane_order(uint i) { return (i & ~127u) | ((i & 28u) << 2) | ((i >> 3) & 12u) | (i & 3u); }
+
 constant float P24 = 16777216.0f, P23 = 8388608.0f, P21 = 2097152.0f, P20 = 1048576.0f, P18 = 262144.0f, P17 = 131072.0f;
 
 static inline float fd_val(ushort b) { return float(as_type<half>(b)); }
@@ -1053,9 +1059,9 @@ static inline float fd_dot32(int qt, device const uchar* blk, uint ib, thread co
     return 0.0f;
 }
 
-static inline void fd_load_x(device const float* xp, thread float4* x, thread float& sxl, thread float& sxh) {
-    device const float4* p = (device const float4*)xp;
-    for (uint i = 0; i < 8u; ++i) x[i] = p[i];
+static inline void fd_load_x(device const float* X, uint s, thread float4* x, thread float& sxl, thread float& sxh) {
+    device const float4* p = (device const float4*)X + (fd_lane_order(s * 32u) >> 2);
+    for (uint i = 0; i < 8u; ++i) x[i] = p[i * 4u];
     const float4 l = x[0] + x[1] + x[2] + x[3], h = x[4] + x[5] + x[6] + x[7];
     sxl = l.x + l.y + l.z + l.w;
     sxh = h.x + h.y + h.z + h.w;
@@ -1083,7 +1089,7 @@ kernel void k_gemv_fd(
     for (uint s = uint(lane); s < n_sub; s += 32u, off += 4u * sb_b) {
         float4 x[8];
         float sxl, sxh;
-        fd_load_x(X + s * 32u, x, sxl, sxh);
+        fd_load_x(X, s, x, sxl, sxh);
         for (int r = 0; r < NTOK_FC; ++r) acc[r] += fd_dot32(QT, rp + uint(r) * a.row_bytes + off, ib, x, sxl, sxh);
     }
     for (int r = 0; r < NTOK_FC; ++r) {
@@ -1098,6 +1104,7 @@ kernel void k_gemv_swiglu_fd(
     device const float* X [[buffer(2)]],
     device float* Y [[buffer(3)]],
     constant SwigluMatArgs& a [[buffer(4)]],
+    device float* Y_lanes [[buffer(5)]], // Y again, in lane order
     uint tg_x [[threadgroup_position_in_grid]],
     ushort n_sg [[simdgroups_per_threadgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]],
@@ -1119,14 +1126,19 @@ kernel void k_gemv_swiglu_fd(
     for (uint s = uint(lane); s < n_sub; s += 32u, og += 4u * sb_g, ou += 4u * sb_u) {
         float4 x[8];
         float sxl, sxh;
-        fd_load_x(X + s * 32u, x, sxl, sxh);
+        fd_load_x(X, s, x, sxl, sxh);
         for (int r = 0; r < NTOK_FC; ++r) ag[r] += fd_dot32(QT, rg + uint(r) * a.rb_gate + og, ib, x, sxl, sxh);
         for (int r = 0; r < NTOK_FC; ++r) au[r] += fd_dot32(QT2, ru + uint(r) * a.rb_up + ou, ib, x, sxl, sxh);
     }
     for (int r = 0; r < NTOK_FC; ++r) {
         const float gv = simd_sum(ag[r]);
         const float uv = simd_sum(au[r]);
-        if (lane == 0) Y[row0 + uint(r)] = (gv / (1.0f + exp(-gv))) * uv;
+        if (lane == 0) {
+            const uint row = row0 + uint(r);
+            const float y = (gv / (1.0f + exp(-gv))) * uv;
+            Y[row] = y;
+            Y_lanes[fd_lane_order(row)] = y;
+        }
     }
 }
 

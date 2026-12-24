@@ -568,14 +568,24 @@ bool test_repacked_formats(MetalCtx& ctx) {
     return all_ok;
 }
 
+// The layout k_gemv_fd reads: within 128 values, the 4-value pieces of sub-blocks 0-3 alternate.
+int lane_order(int i) { return (i & ~127) + ((i >> 2) & 7) * 16 + ((i >> 5) & 3) * 4 + (i & 3); }
+
+std::vector<float> to_lane_order(const std::vector<float>& x) {
+    std::vector<float> y(x.size());
+    for (size_t i = 0; i < x.size(); ++i) y[static_cast<size_t>(lane_order(static_cast<int>(i)))] = x[i];
+    return y;
+}
+
 bool test_fd_gemv(MetalCtx& ctx) {
-    constexpr int kNIn = 6656, kNOut = 64;
+    constexpr int kNIn = 6656, kNOut = 128;
     std::mt19937 rng(5150);
     std::normal_distribution<float> xdist(0.0f, 1.0f);
     std::vector<float> h_x(kNIn);
     for (float& v : h_x) v = xdist(rng);
-    MetalBuf d_x = ctx.upload_shared(h_x.data(), h_x.size() * sizeof(float));
+    MetalBuf d_x = ctx.upload_shared(to_lane_order(h_x).data(), h_x.size() * sizeof(float));
     MetalBuf d_y = ctx.alloc_shared(1056 * sizeof(float), true);
+    MetalBuf d_yl = ctx.alloc_shared(kNOut * sizeof(float), true);
     bool all_ok = true;
 
     { // probe: half denormals survive, fd_iq4 rounds
@@ -627,8 +637,9 @@ bool test_fd_gemv(MetalCtx& ctx) {
     }
 
     for (float& v : h_x) v *= 0.02f; // keep the gates out of saturation
-    std::memcpy(d_x.cpu_ptr, h_x.data(), h_x.size() * sizeof(float));
+    std::memcpy(d_x.cpu_ptr, to_lane_order(h_x).data(), h_x.size() * sizeof(float));
     double worst = 0.0;
+    bool lanes_ok = true;
     for (size_t g = 0; g < mats.size(); ++g) {
         for (size_t u = 0; u < mats.size(); ++u) {
             const int rows = ((g + u) & 1u) ? 2 : 4;
@@ -641,6 +652,7 @@ bool test_fd_gemv(MetalCtx& ctx) {
             [enc setBuffer:MetalCtx::as_buf(d_x) offset:0 atIndex:2];
             [enc setBuffer:MetalCtx::as_buf(d_y) offset:0 atIndex:3];
             [enc setBytes:&a length:sizeof(a) atIndex:4];
+            [enc setBuffer:MetalCtx::as_buf(d_yl) offset:0 atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake((kNOut + 2 * rows - 1) / (2 * rows), 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             ctx.commit_and_wait();
             double err = 0.0, mag = 0.0;
@@ -652,16 +664,80 @@ bool test_fd_gemv(MetalCtx& ctx) {
                 }
                 const double ref = ag / (1.0 + std::exp(-ag)) * au;
                 err = std::max(err, std::fabs(ref - static_cast<const float*>(d_y.cpu_ptr)[r]));
+                lanes_ok &= static_cast<const float*>(d_yl.cpu_ptr)[lane_order(r)] == static_cast<const float*>(d_y.cpu_ptr)[r];
                 mag = std::max(mag, std::fabs(ref));
             }
             worst = std::max(worst, err / mag);
         }
     }
-    const bool ok = worst < 1e-5;
-    std::printf("[fd] swiglu, all %zu type pairs: worst err=%.2e -> %s\n", mats.size() * mats.size(), worst, ok ? "PASS" : "FAIL");
+    const bool ok = worst < 1e-5 && lanes_ok;
+    std::printf("[fd] swiglu, all %zu type pairs: worst err=%.2e, lane-order copy %s -> %s\n", mats.size() * mats.size(), worst,
+                lanes_ok ? "equal" : "DIFFERS", ok ? "PASS" : "FAIL");
     all_ok &= ok;
     for (TestMat& m : mats) ctx.free_buf(m.buf);
-    ctx.free_buf(d_x); ctx.free_buf(d_y);
+    ctx.free_buf(d_x); ctx.free_buf(d_y); ctx.free_buf(d_yl);
+    return all_ok;
+}
+
+// The other kernels that write a matrix input twice: both copies hold the same values, and the plain one is what the
+// kernel computes without the second.
+bool test_lane_copies(MetalCtx& ctx) {
+    constexpr int kH = 6656, kQ = 4096;
+    std::mt19937 rng(808);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    auto rnd = [&](int n) {
+        std::vector<float> v(static_cast<size_t>(n));
+        for (float& x : v) x = dist(rng);
+        return v;
+    };
+    bool all_ok = true;
+    auto check = [&](const char* name, const std::vector<float>& want, const MetalBuf& plain, const MetalBuf& lanes) {
+        int bad = 0;
+        for (int i = 0; i < static_cast<int>(want.size()); ++i) {
+            bad += static_cast<const float*>(plain.cpu_ptr)[i] != want[static_cast<size_t>(i)];
+            bad += static_cast<const float*>(lanes.cpu_ptr)[lane_order(i)] != want[static_cast<size_t>(i)];
+        }
+        std::printf("[fd] %s: mismatches=%d -> %s\n", name, bad, bad ? "FAIL" : "PASS");
+        all_ok &= bad == 0;
+    };
+    auto run = [&](const char* fn, const std::vector<const MetalBuf*>& bufs, const void* args, size_t args_len, int args_at, MTLSize threads) {
+        ctx.begin_cmd();
+        id<MTLComputeCommandEncoder> enc = ctx.encoder();
+        [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso(fn))];
+        for (size_t i = 0; i < bufs.size(); ++i) if (bufs[i]) [enc setBuffer:MetalCtx::as_buf(*bufs[i]) offset:0 atIndex:i];
+        if (args) [enc setBytes:args length:args_len atIndex:static_cast<NSUInteger>(args_at)];
+        [enc dispatchThreads:threads threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        ctx.commit_and_wait();
+    };
+    MetalBuf out = ctx.alloc_shared(kH * sizeof(float), true), lanes = ctx.alloc_shared(kH * sizeof(float), true);
+
+    const std::vector<float> x = rnd(kH);
+    MetalBuf d_x = ctx.upload_shared(x.data(), kH * sizeof(float));
+    run("k_lane_copy", {&d_x, &lanes}, nullptr, 0, 0, MTLSizeMake(kH / 4, 1, 1));
+    check("k_lane_copy", x, d_x, lanes);
+
+    const std::vector<float> att = rnd(kQ), gate = rnd(kQ);
+    MetalBuf d_a = ctx.upload_shared(att.data(), kQ * sizeof(float)), d_b = ctx.upload_shared(att.data(), kQ * sizeof(float));
+    MetalBuf d_g = ctx.upload_shared(gate.data(), kQ * sizeof(float));
+    const uint32_t n4 = kQ / 4;
+    run("k_attn_gate_mul", {&d_a, &d_g}, &n4, sizeof(n4), 2, MTLSizeMake(kQ / 4, 1, 1));
+    run("k_attn_gate_mul_lanes", {&d_b, &d_g, &lanes}, nullptr, 0, 0, MTLSizeMake(kQ / 4, 1, 1));
+    const float* pa = static_cast<const float*>(d_a.cpu_ptr);
+    check("k_attn_gate_mul_lanes", std::vector<float>(pa, pa + kQ), d_b, lanes);
+
+    const std::vector<float> branch = rnd(kH), w1 = rnd(kH), w2 = rnd(kH);
+    MetalBuf d_r1 = ctx.upload_shared(x.data(), kH * sizeof(float)), d_r2 = ctx.upload_shared(x.data(), kH * sizeof(float));
+    MetalBuf d_br = ctx.upload_shared(branch.data(), kH * sizeof(float));
+    MetalBuf d_w1 = ctx.upload_shared(w1.data(), kH * sizeof(float)), d_w2 = ctx.upload_shared(w2.data(), kH * sizeof(float));
+    MetalBuf ref = ctx.alloc_shared(kH * sizeof(float), true);
+    struct { uint32_t n; float post_eps, pre_eps; uint32_t next; } ra{kH, 1e-8f, 1e-5f, 1u};
+    run("k_residual_rmsnorm", {&d_r1, &d_br, &d_w1, &d_w2, &ref, nullptr, &ref}, &ra, sizeof(ra), 5, MTLSizeMake(256, 1, 1));
+    ra.next = 3u;
+    run("k_residual_rmsnorm", {&d_r2, &d_br, &d_w1, &d_w2, &out, nullptr, &lanes}, &ra, sizeof(ra), 5, MTLSizeMake(256, 1, 1));
+    const float* pr = static_cast<const float*>(ref.cpu_ptr);
+    check("k_residual_rmsnorm with lane copy", std::vector<float>(pr, pr + kH), out, lanes);
+
+    for (MetalBuf* b : {&out, &lanes, &d_x, &d_a, &d_b, &d_g, &d_r1, &d_r2, &d_br, &d_w1, &d_w2, &ref}) ctx.free_buf(*b);
     return all_ok;
 }
 
@@ -910,6 +986,7 @@ int main() {
     ok &= test_mixed_swiglu(ctx);
     ok &= test_repacked_formats(ctx);
     ok &= test_fd_gemv(ctx);
+    ok &= test_lane_copies(ctx);
     ok &= test_dflash_selector(ctx);
     ok &= test_flash_attn_prefill_noncausal(ctx);
     ok &= test_splitk_attention(ctx);

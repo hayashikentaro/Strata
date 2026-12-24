@@ -106,8 +106,19 @@ struct ResRmsNormArgs {
     uint n_embd;
     float post_eps;
     float pre_eps;
-    uint do_next_norm; // 1 = write out_norm; 0 = only update res
+    uint do_next_norm; // 1 = write out_norm; 3 = also out_lanes (one row); 0 = only update res
 };
+
+// Position of the i-th float4 of a row in lane order, the layout k_gemv_fd reads (fd_lane_order in glimmer_quant.metal).
+static inline uint lane_order4(uint i) { return (i & ~31u) | ((i & 7u) << 2) | ((i >> 3) & 3u); }
+
+// Copies one row (a multiple of 128 values) into lane order.
+kernel void k_lane_copy(
+    device const float4* x [[buffer(0)]],
+    device float4* y [[buffer(1)]],
+    uint i [[thread_position_in_grid]]) {
+    y[lane_order4(i)] = x[i];
+}
 
 kernel void k_residual_rmsnorm(
     device float* res [[buffer(0)]],
@@ -116,6 +127,7 @@ kernel void k_residual_rmsnorm(
     device const float* next_w [[buffer(3)]],
     device float* out_norm [[buffer(4)]],
     constant ResRmsNormArgs& a [[buffer(5)]],
+    device float4* out_lanes [[buffer(6)]],
     uint row [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]],
@@ -170,7 +182,9 @@ kernel void k_residual_rmsnorm(
 
     // Step 3: Emit out_norm = res * rinv * next_w
     for (uint i = uint(tid); i < n4; i += 256u) {
-        yr[i] = rr[i] * rinv * nw[i];
+        const float4 v = rr[i] * rinv * nw[i];
+        yr[i] = v;
+        if ((a.do_next_norm & 2u) != 0u) out_lanes[lane_order4(i)] = v;
     }
 }
 
@@ -704,6 +718,17 @@ kernel void k_attn_gate_mul(
                               1.0f / (1.0f + exp(-g.z)),
                               1.0f / (1.0f + exp(-g.w)));
     attn_out[i] *= sig;
+}
+
+// k_attn_gate_mul for one row, with a second copy of the result in lane order.
+kernel void k_attn_gate_mul_lanes(
+    device float4* attn_out [[buffer(0)]],
+    device const float4* gate [[buffer(1)]],
+    device float4* out_lanes [[buffer(2)]],
+    uint i [[thread_position_in_grid]]) {
+    const float4 v = attn_out[i] * (1.0f / (1.0f + exp(-gate[i])));
+    attn_out[i] = v;
+    out_lanes[lane_order4(i)] = v;
 }
 
 kernel void k_swiglu_mul(
