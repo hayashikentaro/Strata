@@ -4,6 +4,8 @@
 // 2. Verifies k_gemv_quant (T=1, T=4), k_mm_quant_64x16 (T=8, T=16), k_mm_quant_64x32 (T=32) vs FP64 reference
 // 3. Verifies mixed-type fused k_gemv_swiglu_pair (GSQ-RCO mixed pairs)
 // 4. Verifies k_dflash_selector_chain15 vs cpu_dflash_selector_chain15 bit-for-bit
+// 5. Verifies every load-time repack (k_repack_iq_to_rp) is lossless, through each decoder that reads the result
+// 6. Verifies the T=1 field-denormal kernels: probe, k_gemv_fd per type and row count, k_gemv_swiglu_fd for all type pairs
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -439,6 +441,229 @@ bool test_mixed_swiglu(MetalCtx& ctx) {
     return all_ok;
 }
 
+// ---- Load-time repacked formats and the T=1 field-denormal kernels ----
+
+struct RpType { int src, dst; uint32_t sb_bytes; };
+constexpr RpType kRpTypes[] = {{19, 50, 80}, {29, 50, 80}, {16, 51, 108}, {17, 51, 108}, {22, 51, 108},
+                               {21, 52, 136}, {18, 53, 136}, {11, 55, 112}};
+// Types k_gemv_fd reads: native ones (src == dst) and one source per repacked format.
+constexpr RpType kFdTypes[] = {{10, 10, 84}, {12, 12, 144}, {23, 23, 136}, {29, 50, 80}, {22, 51, 108},
+                               {21, 52, 136}, {18, 53, 136}, {11, 55, 112}};
+
+struct TestMat {
+    MetalBuf buf;
+    uint32_t row_bytes = 0;
+    std::vector<float> w; // host reference decode of the native bytes
+};
+
+// Random native rows, repacked on the GPU when src != dst.
+TestMat make_test_mat(MetalCtx& ctx, const RpType& t, int n_in, int n_out, std::mt19937& rng) {
+    const size_t rb = qtype_row_bytes(t.src, n_in);
+    std::vector<uint8_t> raw(rb * n_out);
+    fill_valid_quant_bytes(t.src, raw.data(), n_out, n_in, rng);
+    TestMat m;
+    m.w.resize(static_cast<size_t>(n_in) * n_out);
+    for (int r = 0; r < n_out; ++r) dequant_row(t.src, raw.data() + r * rb, m.w.data() + static_cast<size_t>(r) * n_in, n_in);
+    m.buf = ctx.upload_shared(raw.data(), raw.size());
+    m.row_bytes = static_cast<uint32_t>(rb);
+    if (t.src == t.dst) return m;
+    const uint32_t nsb = static_cast<uint32_t>(n_out * (n_in / 256));
+    MetalBuf dst = ctx.alloc_shared(static_cast<size_t>(nsb) * t.sb_bytes, true);
+    ctx.begin_cmd();
+    id<MTLComputeCommandEncoder> enc = ctx.encoder();
+    [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc1("k_repack_iq_to_rp", t.src))];
+    [enc setBuffer:MetalCtx::as_buf(m.buf) offset:0 atIndex:0];
+    [enc setBuffer:MetalCtx::as_buf(dst) offset:0 atIndex:1];
+    [enc setBytes:&nsb length:sizeof(nsb) atIndex:2];
+    [enc setBuffer:MetalCtx::as_buf(ctx.iq_tables_buf()) offset:0 atIndex:3];
+    [enc dispatchThreads:MTLSizeMake(nsb, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    ctx.commit_and_wait();
+    ctx.free_buf(m.buf);
+    m.buf = dst;
+    m.row_bytes = static_cast<uint32_t>(n_in / 256) * t.sb_bytes;
+    return m;
+}
+
+// Largest |y - Wx| / (|W_row| |x|) over T tokens, in FP64.
+double rel_err(const TestMat& m, const float* y, const float* x, int n_in, int n_out, int T) {
+    double worst = 0.0;
+    for (int t = 0; t < T; ++t) {
+        for (int r = 0; r < n_out; ++r) {
+            double acc = 0.0, wn = 0.0, xn = 0.0;
+            for (int k = 0; k < n_in; ++k) {
+                const double w = m.w[static_cast<size_t>(r) * n_in + k], v = x[static_cast<size_t>(t) * n_in + k];
+                acc += w * v; wn += w * w; xn += v * v;
+            }
+            const double got = y[static_cast<size_t>(t) * n_out + r];
+            if (!std::isfinite(got)) return 1e9;
+            worst = std::max(worst, std::fabs(got - acc) / std::max(1e-30, std::sqrt(wn * xn)));
+        }
+    }
+    return worst;
+}
+
+bool test_repacked_formats(MetalCtx& ctx) {
+    constexpr int kNIn = 768, kNOut = 48, kT = 16;
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
+    std::vector<float> h_x(kT * kNIn);
+    for (float& v : h_x) v = xdist(rng);
+    MetalBuf d_x = ctx.upload_shared(h_x.data(), h_x.size() * sizeof(float));
+    MetalBuf d_x16 = ctx.alloc_shared(32 * kNIn * sizeof(uint16_t), true);
+    MetalBuf d_y = ctx.alloc_shared(kT * kNOut * sizeof(float), true);
+    MetalBuf d_deq = ctx.alloc_shared(static_cast<size_t>(kNIn) * kNOut * sizeof(float), true);
+    bool all_ok = true;
+    for (const RpType& t : kRpTypes) {
+        TestMat m = make_test_mat(ctx, t, kNIn, kNOut, rng);
+        const uint32_t ne = kNIn * kNOut;
+        const float sc = 1.0f;
+        MatArgs a{kNIn, kNOut, 1, m.row_bytes, kNIn, kNOut, 1.0f, 0};
+        ctx.begin_cmd();
+        id<MTLComputeCommandEncoder> enc = ctx.encoder();
+        [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc1("k_test_dequant_row", t.dst))];
+        [enc setBuffer:MetalCtx::as_buf(m.buf) offset:0 atIndex:0];
+        [enc setBuffer:MetalCtx::as_buf(d_deq) offset:0 atIndex:1];
+        [enc setBytes:&ne length:sizeof(ne) atIndex:2];
+        [enc setBytes:&sc length:sizeof(sc) atIndex:3];
+        [enc setBuffer:MetalCtx::as_buf(ctx.iq_tables_buf()) offset:0 atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(ne / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc3("k_gemv_quant", t.dst, 0, 1))];
+        [enc setBuffer:MetalCtx::as_buf(d_x) offset:0 atIndex:1];
+        [enc setBuffer:MetalCtx::as_buf(d_y) offset:0 atIndex:2];
+        [enc setBytes:&a length:sizeof(a) atIndex:3];
+        [enc setThreadgroupMemoryLength:16 atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake((kNOut + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        ctx.commit_and_wait();
+        int bad = 0;
+        for (size_t i = 0; i < m.w.size(); ++i) bad += static_cast<const float*>(d_deq.cpu_ptr)[i] != m.w[i];
+        const double e1 = rel_err(m, static_cast<const float*>(d_y.cpu_ptr), h_x.data(), kNIn, kNOut, 1);
+
+        a.n_tok = kT;
+        F32ToF16Args fa{kNIn, kT, 32, kNIn};
+        ctx.begin_cmd();
+        enc = ctx.encoder();
+        [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso("k_f32_to_f16"))];
+        [enc setBuffer:MetalCtx::as_buf(d_x) offset:0 atIndex:0];
+        [enc setBuffer:MetalCtx::as_buf(d_x16) offset:0 atIndex:1];
+        [enc setBytes:&fa length:sizeof(fa) atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(32 * (kNIn >> 2), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc2("k_mm_16xN_sb256", t.dst, 16))];
+        [enc setBuffer:MetalCtx::as_buf(m.buf) offset:0 atIndex:0];
+        [enc setBuffer:MetalCtx::as_buf(d_x16) offset:0 atIndex:1];
+        [enc setBuffer:MetalCtx::as_buf(d_y) offset:0 atIndex:2];
+        [enc setBytes:&a length:sizeof(a) atIndex:3];
+        [enc setBuffer:MetalCtx::as_buf(ctx.iq_tables_buf()) offset:0 atIndex:4];
+        [enc setThreadgroupMemoryLength:32u * 40u * 2u atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(kNOut / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        ctx.commit_and_wait();
+        const double e16 = rel_err(m, static_cast<const float*>(d_y.cpu_ptr), h_x.data(), kNIn, kNOut, kT);
+        const bool ok = bad == 0 && e1 < 1e-6 && e16 < 1e-3;
+        std::printf("[repack] %-8s -> %d: decode mismatches=%d g1=%.2e sb16=%.2e -> %s\n",
+                    qtype_name(t.src), t.dst, bad, e1, e16, ok ? "PASS" : "FAIL");
+        all_ok &= ok;
+        ctx.free_buf(m.buf);
+    }
+    ctx.free_buf(d_x); ctx.free_buf(d_x16); ctx.free_buf(d_y); ctx.free_buf(d_deq);
+    return all_ok;
+}
+
+bool test_fd_gemv(MetalCtx& ctx) {
+    constexpr int kNIn = 6656, kNOut = 64;
+    std::mt19937 rng(5150);
+    std::normal_distribution<float> xdist(0.0f, 1.0f);
+    std::vector<float> h_x(kNIn);
+    for (float& v : h_x) v = xdist(rng);
+    MetalBuf d_x = ctx.upload_shared(h_x.data(), h_x.size() * sizeof(float));
+    MetalBuf d_y = ctx.alloc_shared(1056 * sizeof(float), true);
+    bool all_ok = true;
+
+    { // probe: half denormals survive, fd_iq4 rounds
+        static constexpr int8_t kIq4[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+        std::vector<uint16_t> bits(1024);
+        for (int i = 0; i < 1024; ++i) bits[i] = static_cast<uint16_t>(i);
+        MetalBuf d_b = ctx.upload_shared(bits.data(), bits.size() * sizeof(uint16_t));
+        ctx.begin_cmd();
+        id<MTLComputeCommandEncoder> enc = ctx.encoder();
+        [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso("k_fd_probe"))];
+        [enc setBuffer:MetalCtx::as_buf(d_b) offset:0 atIndex:0];
+        [enc setBuffer:MetalCtx::as_buf(d_y) offset:0 atIndex:1];
+        [enc dispatchThreads:MTLSizeMake(1056, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        ctx.commit_and_wait();
+        const float* v = static_cast<const float*>(d_y.cpu_ptr);
+        int bad = 0;
+        for (int i = 0; i < 1024; ++i) bad += v[i] != static_cast<float>(i);
+        for (int i = 0; i < 32; ++i) bad += v[1024 + i] != static_cast<float>(kIq4[i & 15]);
+        std::printf("[fd] probe mismatches=%d -> %s\n", bad, bad ? "FAIL" : "PASS");
+        all_ok &= bad == 0;
+        ctx.free_buf(d_b);
+    }
+
+    std::vector<TestMat> mats;
+    for (const RpType& t : kFdTypes) {
+        mats.push_back(make_test_mat(ctx, t, kNIn, kNOut, rng));
+        const TestMat& m = mats.back();
+        double worst = 0.0;
+        for (int rows : {2, 4, 8}) {
+            for (int sgs : {2, 4}) {
+                std::memset(d_y.cpu_ptr, 0, kNOut * sizeof(float));
+                MatArgs a{kNIn, kNOut, 1, m.row_bytes, kNIn, kNOut, 1.0f, 0};
+                ctx.begin_cmd();
+                id<MTLComputeCommandEncoder> enc = ctx.encoder();
+                [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc3("k_gemv_fd", t.dst, 0, rows))];
+                [enc setBuffer:MetalCtx::as_buf(m.buf) offset:0 atIndex:0];
+                [enc setBuffer:MetalCtx::as_buf(d_x) offset:0 atIndex:1];
+                [enc setBuffer:MetalCtx::as_buf(d_y) offset:0 atIndex:2];
+                [enc setBytes:&a length:sizeof(a) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((kNOut + rows * sgs - 1) / (rows * sgs), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(sgs * 32, 1, 1)];
+                ctx.commit_and_wait();
+                worst = std::max(worst, rel_err(m, static_cast<const float*>(d_y.cpu_ptr), h_x.data(), kNIn, kNOut, 1));
+            }
+        }
+        const bool ok = worst < 1e-7;
+        std::printf("[fd] gemv qt=%d err=%.2e -> %s\n", t.dst, worst, ok ? "PASS" : "FAIL");
+        all_ok &= ok;
+    }
+
+    for (float& v : h_x) v *= 0.02f; // keep the gates out of saturation
+    std::memcpy(d_x.cpu_ptr, h_x.data(), h_x.size() * sizeof(float));
+    double worst = 0.0;
+    for (size_t g = 0; g < mats.size(); ++g) {
+        for (size_t u = 0; u < mats.size(); ++u) {
+            const int rows = ((g + u) & 1u) ? 2 : 4;
+            SwigluMatArgs a{kNIn, kNOut, 1, mats[g].row_bytes, mats[u].row_bytes, kNIn, kNOut, 1.0f, 1.0f, 0};
+            ctx.begin_cmd();
+            id<MTLComputeCommandEncoder> enc = ctx.encoder();
+            [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc3("k_gemv_swiglu_fd", kFdTypes[g].dst, kFdTypes[u].dst, rows))];
+            [enc setBuffer:MetalCtx::as_buf(mats[g].buf) offset:0 atIndex:0];
+            [enc setBuffer:MetalCtx::as_buf(mats[u].buf) offset:0 atIndex:1];
+            [enc setBuffer:MetalCtx::as_buf(d_x) offset:0 atIndex:2];
+            [enc setBuffer:MetalCtx::as_buf(d_y) offset:0 atIndex:3];
+            [enc setBytes:&a length:sizeof(a) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((kNOut + 2 * rows - 1) / (2 * rows), 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            ctx.commit_and_wait();
+            double err = 0.0, mag = 0.0;
+            for (int r = 0; r < kNOut; ++r) {
+                double ag = 0.0, au = 0.0;
+                for (int k = 0; k < kNIn; ++k) {
+                    ag += static_cast<double>(mats[g].w[static_cast<size_t>(r) * kNIn + k]) * h_x[k];
+                    au += static_cast<double>(mats[u].w[static_cast<size_t>(r) * kNIn + k]) * h_x[k];
+                }
+                const double ref = ag / (1.0 + std::exp(-ag)) * au;
+                err = std::max(err, std::fabs(ref - static_cast<const float*>(d_y.cpu_ptr)[r]));
+                mag = std::max(mag, std::fabs(ref));
+            }
+            worst = std::max(worst, err / mag);
+        }
+    }
+    const bool ok = worst < 1e-5;
+    std::printf("[fd] swiglu, all %zu type pairs: worst err=%.2e -> %s\n", mats.size() * mats.size(), worst, ok ? "PASS" : "FAIL");
+    all_ok &= ok;
+    for (TestMat& m : mats) ctx.free_buf(m.buf);
+    ctx.free_buf(d_x); ctx.free_buf(d_y);
+    return all_ok;
+}
+
 bool test_dflash_selector(MetalCtx& ctx) {
     constexpr int kVocab = 1024, kRank = 256, kSteps = 15;
     std::mt19937 rng(999);
@@ -576,6 +801,8 @@ int main() {
     bool ok = true;
     ok &= test_all_25_quants(ctx);
     ok &= test_mixed_swiglu(ctx);
+    ok &= test_repacked_formats(ctx);
+    ok &= test_fd_gemv(ctx);
     ok &= test_dflash_selector(ctx);
     ok &= test_flash_attn_prefill_noncausal(ctx);
     std::printf("=== GLIMMER_METAL_TESTS: %s ===\n", ok ? "ALL PASS" : "FAILED");
