@@ -65,6 +65,9 @@ public:
     // Command buffer / compute encoder lifecycle (batches full forward pass into 1 CB!).
     void begin_cmd();
     void end_encoder();
+    // Opens an encoder whose dispatches may overlap on the GPU, for work that does not depend on one another.
+    // Close it with end_encoder(); the next encoder() is an ordinary serial one.
+    void begin_concurrent();
     void commit_and_wait();
     void commit_async();
     void wait_idle();

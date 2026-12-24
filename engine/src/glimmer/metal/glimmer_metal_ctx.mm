@@ -396,6 +396,11 @@ void MetalCtx::end_encoder() {
     }
 }
 
+void MetalCtx::begin_concurrent() {
+    end_encoder();
+    impl_->cur_enc = [command_buffer() computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+}
+
 id<MTLCommandBuffer> MetalCtx::command_buffer() {
     if (!impl_->cur_cb) {
         impl_->cur_cb = [impl_->queue commandBufferWithUnretainedReferences];

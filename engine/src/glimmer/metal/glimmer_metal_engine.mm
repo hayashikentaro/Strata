@@ -1862,10 +1862,14 @@ struct GlimmerEngine::Impl {
             }
 
             // Q, K, V, Attention Gate projections (convert x_norm_buf -> x_f16_buf once!)
+            // For T <= 4 each is one dispatch without shared scratch, so the four may overlap on the GPU.
+            const bool overlap = use_fd_gemv && !force_mm && T <= 4;
+            if (overlap) ctx.begin_concurrent();
             enc_project(lw.wq, x_norm_buf, 0, q_buf, 0, T, force_mm, false, "wq");
             enc_project(lw.wk, x_norm_buf, 0, k_buf, 0, T, force_mm, true, "wk");
             enc_project(lw.wv, x_norm_buf, 0, v_buf, 0, T, force_mm, true, "wv");
             enc_project(lw.wgate, x_norm_buf, 0, attn_gate_buf, 0, T, force_mm, true, "wgate");
+            if (overlap) ctx.end_encoder();
 
             // QK-Norm + Interleaved RoPE + KV Cache Write (note: for slot_id > 0, offset cache buffers!)
             {
