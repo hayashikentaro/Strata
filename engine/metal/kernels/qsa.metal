@@ -345,7 +345,7 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
     constexpr int HPG = QH / QKV;   // query heads per kv head
     // qs swizzled as [HPG][8][32] so lane reads qs[h][slot][lane] with zero bank conflicts; ks/vs staged once per chunk
     threadgroup float qs[HPG][8][32];
-    threadgroup float s[HPG][QCH];
+    alignas(16) threadgroup float s[HPG][QCH];
     threadgroup int cid[QCH];
     threadgroup float ks[QCH][4];
     threadgroup float vs[QCH][4];

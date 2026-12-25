@@ -114,8 +114,20 @@ bool Window::pc_setup(int C) {
             b.v6 = true; b.v6tg = true; b.ms = 4; b.tm = 16;
             b.gu3[0] = 16; b.gu3[1] = 32; b.gu3[2] = 128; b.gu3[3] = 4;
             b.dn3[0] = 16; b.dn3[1] = 64; b.dn3[2] = 128; b.dn3[3] = 4;
-            if (const char* e = std::getenv("STRATA_PROMPT_GU_TG")) std::sscanf(e, "%d,%d,%d", &b.gu3[1], &b.gu3[2], &b.gu3[3]);
-            if (const char* e = std::getenv("STRATA_PROMPT_DN_TG")) std::sscanf(e, "%d,%d,%d", &b.dn3[1], &b.dn3[2], &b.dn3[3]);
+            if (const char* e = std::getenv("STRATA_PROMPT_GU_TG")) {
+                int tn = 0, tk = 0, sg = 0;
+                const bool valid = std::sscanf(e, "%d,%d,%d", &tn, &tk, &sg) == 3 && tk == 128 && tn > 0 && (NFF % tn) == 0 &&
+                                   ((tn == 32 && (sg == 4 || sg == 2)) || (tn == 64 && sg == 4) || (tn == 16 && sg == 2));
+                if (valid) { b.gu3[1] = tn; b.gu3[2] = tk; b.gu3[3] = sg; }
+                else std::fprintf(stderr, "strata metal: ignoring invalid STRATA_PROMPT_GU_TG='%s' (keeping %d,%d,%d)\n", e, b.gu3[1], b.gu3[2], b.gu3[3]);
+            }
+            if (const char* e = std::getenv("STRATA_PROMPT_DN_TG")) {
+                int tn = 0, tk = 0, sg = 0;
+                const bool valid = std::sscanf(e, "%d,%d,%d", &tn, &tk, &sg) == 3 && tk == 128 && tn > 0 && (N % tn) == 0 &&
+                                   ((tn == 32 && (sg == 4 || sg == 2)) || (tn == 64 && (sg == 4 || sg == 2)) || (tn == 16 && sg == 2));
+                if (valid) { b.dn3[1] = tn; b.dn3[2] = tk; b.dn3[3] = sg; }
+                else std::fprintf(stderr, "strata metal: ignoring invalid STRATA_PROMPT_DN_TG='%s' (keeping %d,%d,%d)\n", e, b.dn3[1], b.dn3[2], b.dn3[3]);
+            }
         }
     }
     // the .strata experts on the matrix units (q4m_mm.metal): the ragged-tile plan of v6, tiles gate/up 16,32,4 and down 32,32,4 (Q4M_PF_MM=0: the pair kernels;
@@ -222,7 +234,8 @@ bool Window::pc_setup(int C) {
     // b.meta's gate/up and down grids are mm_scan's to write, one layer's worth per layer, from the plan (pc_chunk):
     // the v2 tile is the layer's quant type's, so one grid for the whole chunk cannot be right (src/moe_tiles.h)
     std::fprintf(stderr, "strata metal: prompt kernels (mac-kern's prompt chain) for chunks of %d rows, %s, ready in %.0f ms\n",
-                 C, b.k4 ? "matrix-unit register operands (COOP_K4)" : "the older expert / attention kernels (no M5 layout)",
+                 C, b.k4 ? "matrix-unit register operands (COOP_K4)"
+                         : (b.v6tg ? "threadgroup-staged ragged-tile experts (v6_tg)" : "the older expert / attention kernels (no M5 layout)"),
                  now_ms() - t0);
     return true;
 }
@@ -1120,14 +1133,9 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
                    mtl::Arg::B(dead_of(sp.set, qi)), mtl::Arg::B(pooled_of(sp.set, qi)), mtl::Arg::V(a), mtl::Arg::B(mrope_)},
                   G_QPREP, sp.len, 256);
                 if (sp.pos0 + sp.len > PC_QB) {
-                    if (b.k4)
-                        D(P_(b.lqsa, "qsa_score_mm"), {mtl::Arg::B(b.qidx, o_qi), mtl::Arg::B(pooled_of(sp.set, qi)),
-                                                        mtl::Arg::B(dead_of(sp.set, qi)), mtl::Arg::B(b.scores, o_sc), mtl::Arg::V(a)},
-                          (uint32_t) (((sp.pos0 + sp.len) / 4 + 1 + 63) / 64), (sp.len + 15) / 16, 128);
-                    else
-                        D(P_(b.lqsa, "qsa_score"), {mtl::Arg::B(b.qidx, o_qi), mtl::Arg::B(pooled_of(sp.set, qi)),
+                    D(P_(b.lqsa, "qsa_score_mm"), {mtl::Arg::B(b.qidx, o_qi), mtl::Arg::B(pooled_of(sp.set, qi)),
                                                     mtl::Arg::B(dead_of(sp.set, qi)), mtl::Arg::B(b.scores, o_sc), mtl::Arg::V(a)},
-                          (uint32_t) (((sp.pos0 + sp.len) / 4 + 1 + 7) / 8), sp.len, 256);
+                      (uint32_t) (((sp.pos0 + sp.len) / 4 + 1 + 63) / 64), (sp.len + 15) / 16, 128);
                 }
                 D(P_(b.lqsa, "qsa_topk"), {mtl::Arg::B(b.scores, o_sc), mtl::Arg::B(b.qids, o_id), mtl::Arg::V(a)}, sp.len, 1, 1024);
                 if (b.k4) {
@@ -1138,6 +1146,14 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
                        mtl::Arg::B(ksc_of(sp.set, qi)), mtl::Arg::B(vsc_of(sp.set, qi)), mtl::Arg::B(b.qids, o_id),
                        mtl::Arg::B(b.part, o_pt), mtl::Arg::V(a)},
                       PC_QCHUNKS, G_QKV, 32, sp.len);
+                } else if ((G_QH / G_QKV) == 8 && !(std::getenv("STRATA_PROMPT_QSA_SG") && std::string(std::getenv("STRATA_PROMPT_QSA_SG")) == "0")) {
+                    const uint32_t nq = (uint32_t) sp.len * G_QOUT;
+                    D(P_(b.lqsa, "qsa_q_f16"), {mtl::Arg::B(b.qcur, o_qc), mtl::Arg::B(b.qcurh, o_qch), mtl::Arg::V(nq)}, (nq + 255) / 256, 1, 256);
+                    D(P_(b.lqsa, "qsa_attn_sg"),
+                      {mtl::Arg::B(b.qcurh, o_qch), mtl::Arg::B(kq_of(sp.set, qi)), mtl::Arg::B(vq_of(sp.set, qi)),
+                       mtl::Arg::B(ksc_of(sp.set, qi)), mtl::Arg::B(vsc_of(sp.set, qi)), mtl::Arg::B(b.qids, o_id),
+                       mtl::Arg::B(b.part, o_pt), mtl::Arg::V(a)},
+                      PC_QCHUNKS, G_QKV, 128, sp.len);
                 } else {
                     D(P_(b.lqsa, "qsa_attn"),
                       {mtl::Arg::B(b.qcur, o_qc), mtl::Arg::B(kq_of(sp.set, qi)), mtl::Arg::B(vq_of(sp.set, qi)),

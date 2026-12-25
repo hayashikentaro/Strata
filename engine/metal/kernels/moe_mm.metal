@@ -1742,7 +1742,7 @@ kernel void mm_down6_tg(device const uchar* W [[buffer(0)]], device const half* 
                         device const uchar* W2 [[buffer(7)]], device const uchar* W3 [[buffer(8)]],
                         uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int TM = 16, NTH = SG * 32;
-    threadgroup half wt[TN * TK];
+    alignas(16) threadgroup half wt[TN * TK];
     threadgroup uint tab[fmt<F>::TAB];
     load_tab<F>(tab, tid, NTH);
     const int2 tl = tiles[tg.y];
