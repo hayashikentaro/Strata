@@ -159,6 +159,7 @@ kernel void qsa_attn_sg(device const half* qh [[buffer(0)]], device const char* 
                         uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                         ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     constexpr int HPG = QH / QKV, NCH = (QBUDGET + QCH - 1) / QCH;
+    static_assert(QCH == 64 && QD == 256, "qsa_attn_sg assumes QCH == 64 and QD == 256");
     constexpr int KSTR = 36, PSTR = QCH + 4, QSTR = QD + 4;   // +4 half padding avoids 32-bank threadgroup conflicts
     alignas(16) threadgroup half kv_tg[4 * 32 * KSTR];        // 9 KB: Phase 1 uses [4][16][36] + tq[8][260]; Phase 3 uses [4][32][36]
     threadgroup float s[HPG * PSTR];                          // 2.1 KB

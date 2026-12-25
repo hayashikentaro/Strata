@@ -102,8 +102,8 @@ bool Window::pc_setup(int C) {
             if (!std::getenv("STRATA_PROMPT_GU")) { b.gu3[1] = 16; b.gu3[2] = 32; b.gu3[3] = 4; }   // measured (moe_mm_parity, T 2048): the accumulators of MS subtiles x gate/up need the narrow tile
             if (!std::getenv("STRATA_PROMPT_DN")) { b.dn3[1] = 32; b.dn3[2] = 32; b.dn3[3] = 4; }
         }
-    } else if (!sx_on_ && !(std::getenv("STRATA_PROMPT_V6TG") && std::string(std::getenv("STRATA_PROMPT_V6TG")) == "0")) {
-        // M1-M4 (!k4): threadgroup-staged ragged-tile expert GEMMs (mm_gu6_tg / mm_down6_tg, MS=4 weight reuse)
+    } else if (!sx_on_ && std::getenv("STRATA_PROMPT_V6TG") && std::string(std::getenv("STRATA_PROMPT_V6TG")) == "1") {
+        // M1-M4 (!k4): opt-in threadgroup-staged ragged-tile expert GEMMs (mm_gu6_tg / mm_down6_tg, MS=4 weight reuse)
         auto kq_ok = [](int t) { return t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K; };
         bool ok = true;
         for (int l = 0; l < G_NL && ok; ++l) {
@@ -272,7 +272,7 @@ void Window::pc_kprof(const std::vector<mtl::Dispatch>& ds, int nT, int64_t pos0
         e.second += 1;
     }
     const double g0 = now_ms();
-    static const bool graph_on = !(std::getenv("STRATA_PROMPT_GRAPH") && std::string(std::getenv("STRATA_PROMPT_GRAPH")) == "0");
+    static const bool graph_on = std::getenv("STRATA_PROMPT_GRAPH") && std::string(std::getenv("STRATA_PROMPT_GRAPH")) == "1";
     const double gg = graph_on ? cx_->run_graph(ds) : cx_->run(ds);
     const char* path = std::getenv("STRATA_PROMPT_KPROF");
     FILE* f = path != nullptr && path[0] == '/' ? std::fopen(path, "w") : stderr;
@@ -465,12 +465,10 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                    mtl::Arg::B(b.go), mtl::Arg::V(ga)},
                   G_HV * 4, 1, 128);
             } else {
-                const char* gsn = gdn_scan_name(cx_->device_name(), nT);
-                const uint32_t gtg = std::string(gsn).rfind("gdn_scanr_8", 0) == 0 ? 256u : 128u;
-                D(P_(b.lgdn, gsn, mtl::Constants().i(6, 0)),
+                D(P_(b.lgdn, gdn_scan_name(cx_->device_name(), nT), mtl::Constants().i(6, 0)),
                   {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(b.gqn), mtl::Arg::B(b.gkn), mtl::Arg::B(b.gvc), mtl::Arg::B(b.ggb),
                    mtl::Arg::B(b.gkq), mtl::Arg::B(b.go), mtl::Arg::V(ga)},
-                  G_HV * 4, 1, gtg);
+                  G_HV * 4, 1, 32 * 4);
             }
             if (b.fused)
                 D(P_(b.lgdn, "gdn_post", mtl::Constants().i(7, G_GDNF), "gdn_post_f"),
@@ -519,7 +517,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                   {mtl::Arg::B(b.qcurh), mtl::Arg::B(kq_[(size_t) qi]), mtl::Arg::B(vq_[(size_t) qi]), mtl::Arg::B(ksc_[(size_t) qi]),
                    mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(b.qids), mtl::Arg::B(b.part), mtl::Arg::V(a)},
                   PC_QCHUNKS, G_QKV, 32, nT);
-            } else if ((G_QH / G_QKV) == 8 && !(std::getenv("STRATA_PROMPT_QSA_SG") && std::string(std::getenv("STRATA_PROMPT_QSA_SG")) == "0")) {
+            } else if ((G_QH / G_QKV) == 8 && std::getenv("STRATA_PROMPT_QSA_SG") && std::string(std::getenv("STRATA_PROMPT_QSA_SG")) == "1") {
                 const uint32_t nq = (uint32_t) nT * G_QOUT;
                 D(P_(b.lqsa, "qsa_q_f16"), {mtl::Arg::B(b.qcur), mtl::Arg::B(b.qcurh), mtl::Arg::V(nq)}, (nq + 255) / 256, 1, 256, 1, false);
                 D(P_(b.lqsa, "qsa_attn_sg"),
@@ -809,7 +807,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             return h;
         });
     }
-    static const bool graph_on = !(std::getenv("STRATA_PROMPT_GRAPH") && std::string(std::getenv("STRATA_PROMPT_GRAPH")) == "0");
+    static const bool graph_on = std::getenv("STRATA_PROMPT_GRAPH") && std::string(std::getenv("STRATA_PROMPT_GRAPH")) == "1";
     const double g = graph_on ? cx_->run_graph(ds) : cx_->run(ds);
     b.gpu_ms += 1000.0 * g;
     hp_ = 1 - hp_;
@@ -1077,13 +1075,11 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
                        mtl::Arg::B(b.go, o_gvc), mtl::Arg::V(ga)},
                       G_HV * 4, 1, 128);
                 } else {
-                    const char* gsn = gdn_scan_name(cx_->device_name(), sp.len);
-                    const uint32_t gtg = std::string(gsn).rfind("gdn_scanr_8", 0) == 0 ? 256u : 128u;
-                    D(P_(b.lgdn, gsn, mtl::Constants().i(6, 0)),
+                    D(P_(b.lgdn, gdn_scan_name(cx_->device_name(), sp.len), mtl::Constants().i(6, 0)),
                       {mtl::Arg::B(gst_of(sp.set, gi)), mtl::Arg::B(b.gqn, o_gqn), mtl::Arg::B(b.gkn, o_gqn),
                        mtl::Arg::B(b.gvc, o_gvc), mtl::Arg::B(b.ggb, o_ggb), mtl::Arg::B(b.gkq, o_gkq),
                        mtl::Arg::B(b.go, o_gvc), mtl::Arg::V(ga)},
-                      G_HV * 4, 1, gtg);
+                      G_HV * 4, 1, 32 * 4);
                 }
                 if (b.fused)
                     D(P_(b.lgdn, "gdn_post", mtl::Constants().i(7, G_GDNF), "gdn_post_f"),
@@ -1146,7 +1142,7 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
                        mtl::Arg::B(ksc_of(sp.set, qi)), mtl::Arg::B(vsc_of(sp.set, qi)), mtl::Arg::B(b.qids, o_id),
                        mtl::Arg::B(b.part, o_pt), mtl::Arg::V(a)},
                       PC_QCHUNKS, G_QKV, 32, sp.len);
-                } else if ((G_QH / G_QKV) == 8 && !(std::getenv("STRATA_PROMPT_QSA_SG") && std::string(std::getenv("STRATA_PROMPT_QSA_SG")) == "0")) {
+                } else if ((G_QH / G_QKV) == 8 && std::getenv("STRATA_PROMPT_QSA_SG") && std::string(std::getenv("STRATA_PROMPT_QSA_SG")) == "1") {
                     const uint32_t nq = (uint32_t) sp.len * G_QOUT;
                     D(P_(b.lqsa, "qsa_q_f16"), {mtl::Arg::B(b.qcur, o_qc), mtl::Arg::B(b.qcurh, o_qch), mtl::Arg::V(nq)}, (nq + 255) / 256, 1, 256);
                     D(P_(b.lqsa, "qsa_attn_sg"),

@@ -153,7 +153,7 @@ static inline void stage_w(device const uchar* w0, uint row_bytes, int k0, threa
             device const packed_ushort4* qh = (device const packed_ushort4*)(b + 128 + 32 * n + 16 * m);
             device const char* sc = (device const char*)(b + 192);
             const float d = rdh(b + 208);
-            const half ds1 = half(d * float(sc[8 * n + m + 2 * p])), ds2 = half(d * float(sc[8 * n + m + 2 * p + 4]));
+            const float ds1 = d * float(sc[8 * n + m + 2 * p]), ds2 = d * float(sc[8 * n + m + 2 * p + 4]);
             const uint sh0 = uint(2 * p), sh1 = uint(2 * p + 4);
             const int p0 = 32 * p + 16 * m;
             threadgroup half2* d0 = (threadgroup half2*)(dst + r * 128 + p0);
@@ -164,8 +164,8 @@ static inline void stage_w(device const uchar* w0, uint row_bytes, int k0, threa
                     const ushort l = lv[k], h = hv[k];
                     const ushort a0 = (l & 0x0F0Fu) | (((h >> sh0) & 0x0303u) << 4);
                     const ushort a1 = ((l >> 4) & 0x0F0Fu) | (((h >> sh1) & 0x0303u) << 4);
-                    d0[4 * v + k] = half2(short(a0 & 0xFFu) - 32, short(a0 >> 8) - 32) * ds1;
-                    d1[4 * v + k] = half2(short(a1 & 0xFFu) - 32, short(a1 >> 8) - 32) * ds2;
+                    d0[4 * v + k] = half2(float2(short(a0 & 0xFFu) - 32, short(a0 >> 8) - 32) * ds1);
+                    d1[4 * v + k] = half2(float2(short(a1 & 0xFFu) - 32, short(a1 >> 8) - 32) * ds2);
                 }
             }
         }
