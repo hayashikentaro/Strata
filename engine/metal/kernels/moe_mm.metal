@@ -1659,7 +1659,9 @@ kernel void mm_gu6_tg(device const uchar* W [[buffer(0)]], device const half* XS
                       device const uchar* W2 [[buffer(7)]], device const uchar* W3 [[buffer(8)]],
                       uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int TM = 16, NTH = SG * 32;
-    threadgroup half wt[TN * TK];   // single 8 KB weight tile, reused between gate, up, and float epilogue
+    // the float epilogue reuses wt for MS 16 x TN float subtiles: keep the tile large and aligned enough for it
+    static_assert(TK * 2 >= MS * 16 * 4, "mm_gu6_tg: wt too small for the float epilogue");
+    alignas(16) threadgroup half wt[TN * TK];   // single 8 KB weight tile, reused between gate, up, and float epilogue
     threadgroup uint tab[fmt<F>::TAB];
     load_tab<F>(tab, tid, NTH);
     const int2 tl = tiles[tg.y];

@@ -1064,11 +1064,13 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
                        mtl::Arg::B(b.go, o_gvc), mtl::Arg::V(ga)},
                       G_HV * 4, 1, 128);
                 } else {
-                    D(P_(b.lgdn, gdn_scan_name(cx_->device_name(), sp.len), mtl::Constants().i(6, 0)),
+                    const char* gsn = gdn_scan_name(cx_->device_name(), sp.len);
+                    const uint32_t gtg = std::string(gsn).rfind("gdn_scanr_8", 0) == 0 ? 256u : 128u;
+                    D(P_(b.lgdn, gsn, mtl::Constants().i(6, 0)),
                       {mtl::Arg::B(gst_of(sp.set, gi)), mtl::Arg::B(b.gqn, o_gqn), mtl::Arg::B(b.gkn, o_gqn),
                        mtl::Arg::B(b.gvc, o_gvc), mtl::Arg::B(b.ggb, o_ggb), mtl::Arg::B(b.gkq, o_gkq),
                        mtl::Arg::B(b.go, o_gvc), mtl::Arg::V(ga)},
-                      G_HV * 4, 1, 32 * 4);
+                      G_HV * 4, 1, gtg);
                 }
                 if (b.fused)
                     D(P_(b.lgdn, "gdn_post", mtl::Constants().i(7, G_GDNF), "gdn_post_f"),
@@ -1164,8 +1166,8 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
         const int nent = nT * TOPK, nblk = (nent + 1023) / 1024;
         const MoeTile gu2 = gu2_tile(eg.type), dn2 = dn2_tile(ed.type);
         PcMmPlanArgs pa{(uint32_t) nent, TOPK, (uint32_t) nexp_, (uint32_t) (b.v6 ? b.ms : b.tm), (uint32_t) nblk,
-                        (uint32_t) (b.v3e ? moe_grid_x(NFF, b.gu3[1], b.gu3[3]) : moe_grid_x(NFF, gu2.tn)),
-                        (uint32_t) (b.v3e ? moe_grid_x(N, b.dn3[1], b.dn3[3]) : moe_grid_x(N, dn2.tn))};
+                        (uint32_t) (b.v3e ? moe_grid_x(NFF, b.gu3[1], b.gu3[3]) : moe_grid_x(NFF, b.v6tg ? b.gu3[1] : gu2.tn)),
+                        (uint32_t) (b.v3e ? moe_grid_x(N, b.dn3[1], b.dn3[3]) : moe_grid_x(N, b.v6tg ? b.dn3[1] : dn2.tn))};
         const uint32_t nclr = (uint32_t) b.maxrows;
         D(P_(b.lib, "mm_clear"), {mtl::Arg::B(b.stok), mtl::Arg::V(nclr)}, (b.maxrows + 255) / 256, 1, 256);
         D(P_(b.lib, "mm_hist"), {mtl::Arg::B(b.ids), mtl::Arg::B(b.bcnt), mtl::Arg::V(pa)}, nblk, 1, 1024);
@@ -1195,12 +1197,16 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
                                               std::to_string(b.gu3[2]) + "_" + std::to_string(b.gu3[3])
                                         : "mm_gu3_" + std::to_string(eg.type) + "_" + tl3(b.gu3);
             gu.p = P_(b.lib, fn, mtl::Constants().b(7, true), fn + "#k4");
+        } else if (b.v6tg) {
+            const std::string fn = "mm_gu6_tg_" + std::to_string(eg.type) + "_" + std::to_string(b.ms) + "_" + std::to_string(b.gu3[1]) + "_" +
+                                   std::to_string(b.gu3[2]) + "_" + std::to_string(b.gu3[3]);
+            gu.p = P_(b.lib, fn);
         } else {
             const std::string fn = "mm_gu2_" + std::to_string(eg.type) + gu2.name;
             gu.p = P_(b.lib, fn, mtl::Constants().i(5, 0), fn + "#p0");
         }
         gu.args = {mtl::Arg::B(W_, ebase), mtl::Arg::B(b.XS), mtl::Arg::B(b.HS), mtl::Arg::B(b.tiles), mtl::Arg::V(ma)};
-        gu.tg[0] = b.v3e ? 32 * b.gu3[3] : 64;
+        gu.tg[0] = (b.v3e || b.v6tg) ? 32 * b.gu3[3] : 64;
         gu.indirect = &b.meta;
         gu.ind_off = 2 * 4;
         ds.push_back(gu);
@@ -1211,11 +1217,15 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
                                               std::to_string(b.dn3[2]) + "_" + std::to_string(b.dn3[3])
                                         : "mm_down3_" + std::to_string(ed.type) + "_" + tl3(b.dn3);
             dn.p = P_(b.lib, fn, mtl::Constants().b(7, true), fn + "#k4");
+        } else if (b.v6tg) {
+            const std::string fn = "mm_down6_tg_" + std::to_string(ed.type) + "_" + std::to_string(b.ms) + "_" + std::to_string(b.dn3[1]) + "_" +
+                                   std::to_string(b.dn3[2]) + "_" + std::to_string(b.dn3[3]);
+            dn.p = P_(b.lib, fn);
         } else {
             dn.p = P_(b.lib, "mm_down2_" + std::to_string(ed.type) + dn2.name);
         }
         dn.args = {mtl::Arg::B(W_, ebase), mtl::Arg::B(b.HS), mtl::Arg::B(b.YE), mtl::Arg::B(b.tiles), mtl::Arg::V(ma)};
-        dn.tg[0] = b.v3e ? 32 * b.dn3[3] : 64;
+        dn.tg[0] = (b.v3e || b.v6tg) ? 32 * b.dn3[3] : 64;
         dn.indirect = &b.meta;
         dn.ind_off = 5 * 4;
         ds.push_back(dn);
